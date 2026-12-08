@@ -129,12 +129,57 @@ def _session(conn):
     try:
         yield m
     finally:
+        closed = False
         try:
             # Bound the close-session wait so an unresponsive device doesn't
             # hold up the whole process for the full connect timeout.
             m.timeout = min(m.timeout, 5)
             if m.connected:
                 m.close_session()
+            closed = True
+        except Exception:
+            pass
+        if not closed:
+            # The graceful close failed (typically the device is still busy with
+            # an RPC this session sent, after a TimeoutExpiredError): drop our end
+            # and kill the session on the device so it cannot keep the candidate
+            # lock and block every later run.
+            session_id = getattr(m, "session_id", None)
+            try:
+                m._session.close()
+            except Exception:
+                pass
+            _kill_stuck_session(conn, session_id)
+
+
+def _kill_stuck_session(conn, session_id):
+    """Kill a NETCONF session whose graceful close failed, from a fresh session
+    (what `clear netconf-yang session <id>` does on IOS XE). Seen live: a
+    timed-out push left its session open on the device holding the candidate
+    lock, and every later preview / push timed out behind it. Killing it makes
+    the device release its locks and discard its uncommitted candidate changes
+    (RFC 6241 8.3.5.2); a persistent confirmed commit survives the kill
+    (RFC 6241 8.4), so the device still rolls it back at its own timer.
+    Best effort: a note on stderr, never raises, never changes the result."""
+    if not session_id:
+        return
+    try:
+        k = _connect(dict(conn, timeout=min(int(conn.get("timeout") or 30), 30)))
+    except Exception as e:
+        print(f"stuck NETCONF session {session_id}: could not open a session to kill it "
+              f"({type(e).__name__})", file=sys.stderr)
+        return
+    try:
+        if str(getattr(k, "session_id", "")) != str(session_id):
+            k.kill_session(str(session_id))
+            print(f"stuck NETCONF session {session_id}: killed", file=sys.stderr)
+    except Exception as e:
+        print(f"stuck NETCONF session {session_id}: kill failed ({type(e).__name__})", file=sys.stderr)
+    finally:
+        try:
+            k.timeout = 5
+            if k.connected:
+                k.close_session()
         except Exception:
             pass
 

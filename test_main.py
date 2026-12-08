@@ -1106,6 +1106,82 @@ class ConfirmAndCancelCommitTests(unittest.TestCase):
         self.assertFalse(result["rolled_back"])
 
 
+class StuckSessionCleanupTests(unittest.TestCase):
+    """12-08 live: a timed-out push left its NETCONF session open on the device holding the
+    candidate lock; every later run timed out behind it. _session() now kills a session whose
+    graceful close failed, from a fresh session."""
+
+    CONN = {"host": "192.0.2.1", "port": 830, "user": "u", "password": "p", "timeout": 300}
+
+    def _mgr(self, session_id, connected=True, close_error=None):
+        m = MagicMock()
+        m.session_id = session_id
+        m.connected = connected
+        m.timeout = 300
+        if close_error is not None:
+            m.close_session.side_effect = close_error
+        return m
+
+    def test_failed_close_kills_the_old_session_from_a_new_one(self):
+        from ncclient.operations.errors import TimeoutExpiredError
+        stuck = self._mgr("70", close_error=TimeoutExpiredError("busy"))
+        killer = self._mgr("90")
+        with patch.object(main, "_connect", side_effect=[stuck, killer]) as connect:
+            with self.assertRaises(TimeoutExpiredError):
+                with main._session(self.CONN):
+                    raise TimeoutExpiredError("ncclient timed out while waiting for an rpc reply")
+        stuck._session.close.assert_called_once()
+        killer.kill_session.assert_called_once_with("70")
+        killer.close_session.assert_called_once()
+        self.assertEqual(connect.call_args_list[1][0][0]["timeout"], 30)
+
+    def test_clean_close_never_opens_a_second_session(self):
+        ok = self._mgr("71")
+        with patch.object(main, "_connect", side_effect=[ok]) as connect:
+            with main._session(self.CONN):
+                pass
+        ok.close_session.assert_called_once()
+        self.assertEqual(connect.call_count, 1)
+
+    def test_device_already_dropped_the_connection_no_kill(self):
+        gone = self._mgr("72", connected=False)
+        with patch.object(main, "_connect", side_effect=[gone]) as connect:
+            with main._session(self.CONN):
+                pass
+        gone.close_session.assert_not_called()
+        self.assertEqual(connect.call_count, 1)
+
+    def test_kill_problems_never_raise_and_never_replace_the_result(self):
+        stuck = self._mgr("73", close_error=RuntimeError("busy"))
+        killer = self._mgr("91")
+        killer.kill_session.side_effect = RPCError(etree.fromstring(
+            "<rpc-error xmlns='urn:ietf:params:xml:ns:netconf:base:1.0'><error-type>protocol</error-type>"
+            "<error-tag>invalid-value</error-tag><error-severity>error</error-severity></rpc-error>"))
+        with patch.object(main, "_connect", side_effect=[stuck, killer]):
+            with main._session(self.CONN) as m:
+                result = {"success": True, "session": m.session_id}
+        self.assertEqual(result, {"success": True, "session": "73"})
+        with patch.object(main, "_connect", side_effect=[self._mgr("74", close_error=RuntimeError("busy")),
+                                                         OSError("no route")]):
+            with main._session(self.CONN):
+                pass
+
+    def test_never_kills_its_own_new_session(self):
+        stuck = self._mgr("75", close_error=RuntimeError("busy"))
+        same = self._mgr("75")
+        with patch.object(main, "_connect", side_effect=[stuck, same]):
+            with main._session(self.CONN):
+                pass
+        same.kill_session.assert_not_called()
+
+    def test_no_session_id_no_second_connect(self):
+        stuck = self._mgr(None, close_error=RuntimeError("busy"))
+        with patch.object(main, "_connect", side_effect=[stuck]) as connect:
+            with main._session(self.CONN):
+                pass
+        self.assertEqual(connect.call_count, 1)
+
+
 IOSXE_CAP = "http://cisco.com/ns/yang/Cisco-IOS-XE-native?module=Cisco-IOS-XE-native&revision=2024-01-01"
 NXOS_CAP = "http://cisco.com/ns/yang/cisco-nx-os-device?module=cisco-nx-os-device&revision=2024-01-01"
 
