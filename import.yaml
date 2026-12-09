@@ -9,18 +9,6 @@ repositories:
     reference: main
 
 decorators:
-  - name: netconf-common-input
-    schema:
-      $schema: https://json-schema.org/draft/2020-12/schema
-      title: netconf common inputs
-      type: object
-      properties:
-        timeout:
-          description: Seconds to wait for the NETCONF connection/RPC reply. Defaults to 90.
-          type: integer
-          default: 90
-      additionalProperties: true
-
   - name: netconf-is-alive-input
     schema:
       $schema: https://json-schema.org/draft/2020-12/schema

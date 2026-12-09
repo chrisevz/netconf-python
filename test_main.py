@@ -1868,8 +1868,8 @@ class ChunkedPayloadTests(unittest.TestCase):
 
 
 class StackwiseVirtualGuardTests(unittest.TestCase):
-    """StackWise Virtual ports (running carries native/interface/<Type>/stackwise-virtual) are never touched. The shape is the
-    live capture of a StackWise Virtual pair: FortyGigabitEthernet 1/0/24 (link), 1/0/23 and 1/0/13 (dual-active-detection)."""
+    """StackWise Virtual ports (running carries native/interface/<Type>/stackwise-virtual) are never touched. The shape is an
+    example StackWise Virtual pair: FortyGigabitEthernet 1/0/24 (link), 1/0/23 and 1/0/13 (dual-active-detection)."""
 
     NS = "http://cisco.com/ns/yang/Cisco-IOS-XE-native"
     RUNNING = f"""<data xmlns="urn:ietf:params:xml:ns:netconf:base:1.0"><native xmlns="{NS}"><interface>

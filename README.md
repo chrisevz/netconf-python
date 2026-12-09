@@ -25,9 +25,10 @@ NETCONF over SSH (port 830).
 One driver, the same service names for both platforms. The platform is detected from the
 YANG modules the device advertises.
 
-Verified on IOS XE 17.15.5 (Catalyst 9500 stack) and NX-OS 10.5(5) (Nexus 9000v). Other
-IOS XE models and releases (for example IE 3400 / IE 3500, 17.12.x) are untested. If the
-device cannot render the preview as CLI text, the preview falls back to `xml-diff`.
+Verified on IOS XE 17.15.5 (Catalyst 9500 stack) and NX-OS 10.5(5) (Nexus 9000v). On IOS XE
+17.18, reachability, the existing-config check and the preview are verified; the push is
+not yet. Other IOS XE releases are untested. If the device cannot render the preview as
+CLI text, the preview falls back to `xml-diff`.
 
 ## Services
 
@@ -71,6 +72,9 @@ Each service reads the device from the gateway inventory and returns JSON with `
   session, preview returns `error_type=DirtyCandidate` with a `dirty_diff`.
   `force_discard=true` discards them and continues. If another session holds the lock
   longer than `lock_timeout`, the call returns `CandidateLocked`.
+- **Stuck sessions.** If a session cannot be closed cleanly (for example after a timeout),
+  the driver opens a new session and ends the old one with `kill-session`, so it does not
+  keep holding the candidate lock. Best effort: it never changes the result.
 - **Secrets.** `netconf-preview-config` and `netconf-send-config-xml` refuse a `config_xml`
   that still contains an unresolved `$GATEWAYSECRET_` placeholder, so a literal
   placeholder is never sent to a device.
