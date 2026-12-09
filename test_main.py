@@ -2009,5 +2009,286 @@ class FormatForHumansTests(unittest.TestCase):
         self.assertEqual(json.loads(main._format_for_humans(result, "netconf-is-alive")), result)
 
 
+# ---------------------------------------------------------------------------
+# Optional read-only features: check_tacacs (is-alive) and spare_ports (existing-config-check)
+# ---------------------------------------------------------------------------
+import argparse as _argparse
+
+_AAA_OPER = "http://cisco.com/ns/yang/Cisco-IOS-XE-aaa-oper"
+_IF_OPER = "http://cisco.com/ns/yang/Cisco-IOS-XE-interfaces-oper"
+_VERSION_REPLY = ('<data><native xmlns="http://cisco.com/ns/yang/Cisco-IOS-XE-native">'
+                  '<version>17.15</version></native></data>')
+
+
+def _tacacs_entry(group="grp1", addr="192.0.2.10", port=49, sent=5, recv=5, timeouts=0, failures=0):
+    return (f"<aaa-tacacs-stats><group-name>{group}</group-name><tacacs-server-address>{addr}</tacacs-server-address>"
+            f"<port>{port}</port><messages-sent>{sent}</messages-sent><messages-received>{recv}</messages-received>"
+            f"<connection-timeouts>{timeouts}</connection-timeouts><connection-failures>{failures}</connection-failures>"
+            "</aaa-tacacs-stats>")
+
+
+def _tacacs_reply(*entries):
+    return f'<data><aaa-data xmlns="{_AAA_OPER}">{"".join(entries)}</aaa-data></data>'
+
+
+class IsAliveTacacsTests(unittest.TestCase):
+    def _run(self, args, tacacs_reply=None, tacacs_error=None, caps=None, version_reply=_VERSION_REPLY):
+        m = MagicMock()
+        m.server_capabilities = caps if caps is not None else [IOSXE_CAP]
+
+        def fake_get(filter=None):
+            if "aaa-oper" in filter[1]:
+                if tacacs_error is not None:
+                    raise tacacs_error
+                return MagicMock(data_xml=tacacs_reply)
+            return MagicMock(data_xml=version_reply)
+        m.get.side_effect = fake_get
+        session = MagicMock()
+        session.__enter__.return_value = m
+        with patch.object(main, "_session", return_value=session):
+            return main.is_alive({"host": "192.0.2.1", "device_name": "sw-test-01"}, args), m
+
+    def test_default_off_result_identical_and_no_extra_read(self):
+        reference, m = self._run(MagicMock())
+        self.assertEqual(m.get.call_count, 1)
+        for args in (_argparse.Namespace(), _argparse.Namespace(check_tacacs=None),
+                     _argparse.Namespace(check_tacacs=""), _argparse.Namespace(check_tacacs="false"),
+                     _argparse.Namespace(check_tacacs="0"), _argparse.Namespace(check_tacacs=False)):
+            result, m = self._run(args)
+            self.assertEqual(result, reference)
+            self.assertNotIn("tacacs", result)
+            self.assertEqual(m.get.call_count, 1)
+        self.assertEqual(set(reference), {"success", "alive", "host", "device_name", "output",
+                                          "persist_confirmed_commit", "platform", "capabilities",
+                                          "base_capabilities"})
+
+    def test_on_values_parse_like_force_discard(self):
+        for val in ("true", "True", "1", "yes", True):
+            result, _ = self._run(_argparse.Namespace(check_tacacs=val), _tacacs_reply(_tacacs_entry()))
+            self.assertIn("tacacs", result)
+
+    def test_answered_and_only_tacacs_key_added(self):
+        off, _ = self._run(_argparse.Namespace())
+        result, m = self._run(_argparse.Namespace(check_tacacs="true"),
+                              _tacacs_reply(_tacacs_entry(recv=0, timeouts=3), _tacacs_entry(addr="192.0.2.11", recv=7)))
+        self.assertEqual({k: v for k, v in result.items() if k != "tacacs"}, off)
+        self.assertEqual(result["tacacs"]["answered"], True)
+        self.assertIsNone(result["tacacs"]["reason"])
+        self.assertEqual(result["tacacs"]["servers"][1], {
+            "group": "grp1", "address": "192.0.2.11", "port": 49, "messages_sent": 5,
+            "messages_received": 7, "connection_timeouts": 0, "connection_failures": 0})
+        flt = m.get.call_args.kwargs["filter"]
+        self.assertEqual(flt[0], "subtree")
+        root = etree.fromstring(flt[1])
+        self.assertEqual(etree.QName(root).namespace, _AAA_OPER)
+        self.assertEqual(etree.QName(root[0]).localname, "aaa-tacacs-stats")
+
+    def test_none_answered_reports_timeouts(self):
+        result, _ = self._run(_argparse.Namespace(check_tacacs="yes"),
+                              _tacacs_reply(_tacacs_entry(recv=0, timeouts=2), _tacacs_entry(addr="198.51.100.5", recv=0, timeouts=4)))
+        t = result["tacacs"]
+        self.assertTrue(result["success"] and result["alive"])
+        self.assertFalse(t["answered"])
+        self.assertEqual(len(t["servers"]), 2)
+        self.assertEqual(t["reason"], "the switch has TACACS servers but none answered (timeouts: 6)")
+
+    def test_rpc_error_fails_closed_and_keeps_alive(self):
+        result, _ = self._run(_argparse.Namespace(check_tacacs="true"), tacacs_error=_make_rpc_error("unknown-namespace"))
+        self.assertTrue(result["success"] and result["alive"])
+        self.assertFalse(result["tacacs"]["answered"])
+        self.assertEqual(result["tacacs"]["servers"], [])
+        self.assertTrue(result["tacacs"]["reason"])
+
+    def test_generic_error_fails_closed(self):
+        result, _ = self._run(_argparse.Namespace(check_tacacs="true"), tacacs_error=OSError("boom"))
+        self.assertTrue(result["alive"])
+        self.assertFalse(result["tacacs"]["answered"])
+
+    def test_empty_reply_fails_closed(self):
+        for reply in (_tacacs_reply(), "<data/>"):
+            result, _ = self._run(_argparse.Namespace(check_tacacs="true"), reply)
+            self.assertFalse(result["tacacs"]["answered"])
+            self.assertEqual(result["tacacs"]["reason"], "no TACACS statistics returned by the device")
+
+    def test_unparsable_reply_fails_closed(self):
+        result, _ = self._run(_argparse.Namespace(check_tacacs="true"), "not xml")
+        self.assertTrue(result["alive"])
+        self.assertFalse(result["tacacs"]["answered"])
+        self.assertTrue(result["tacacs"]["reason"])
+
+    def test_nxos_not_attempted(self):
+        reply = ('<data><System xmlns="http://cisco.com/ns/yang/cisco-nx-os-device"><showversion-items>'
+                 '<nxosVersion>10.5(5)</nxosVersion></showversion-items></System></data>')
+        result, m = self._run(_argparse.Namespace(check_tacacs="true"), caps=[NXOS_CAP], version_reply=reply)
+        self.assertTrue(result["alive"])
+        self.assertFalse(result["tacacs"]["answered"])
+        self.assertIn("NX-OS", result["tacacs"]["reason"])
+        self.assertEqual(m.get.call_count, 1)
+
+    def test_login_failure_has_no_tacacs_key_and_no_read(self):
+        with patch.object(main, "_session", side_effect=main.AuthenticationError("denied")):
+            result = main.is_alive({"host": "192.0.2.1"}, _argparse.Namespace(check_tacacs="true"))
+        self.assertFalse(result["success"])
+        self.assertFalse(result["alive"])
+        self.assertNotIn("tacacs", result)
+
+    def test_parser_accepts_flag(self):
+        args = main.build_parser().parse_args(["--op", "netconf-is-alive", "--check_tacacs", "true"])
+        self.assertTrue(main._flag_on(args, "check_tacacs"))
+        self.assertFalse(main._flag_on(main.build_parser().parse_args(["--op", "netconf-is-alive"]), "check_tacacs"))
+
+
+def _oper(*pairs):
+    items = "".join(f"<interface><name>{n}</name><oper-status>{s}</oper-status></interface>" for n, s in pairs)
+    return f'<data><interfaces xmlns="{_IF_OPER}">{items}</interfaces></data>'
+
+
+class SparePortsTests(unittest.TestCase):
+    def _check(self, spare, config_xml=None, oper_xml=None, oper_error=None, config_error=None, args=None):
+        m = MagicMock()
+        m.server_capabilities = [IOSXE_CAP]
+        if config_error is not None:
+            m.get_config.side_effect = config_error
+        else:
+            m.get_config.return_value = MagicMock(data_xml=config_xml if config_xml is not None else _native())
+        if oper_error is not None:
+            m.get.side_effect = oper_error
+        else:
+            m.get.return_value = MagicMock(data_xml=oper_xml if oper_xml is not None else _oper())
+        session = MagicMock()
+        session.__enter__.return_value = m
+        if args is None:
+            args = _argparse.Namespace(spare_ports=spare)
+        with patch.object(main, "_session", return_value=session):
+            return main.existing_config_check({"host": "192.0.2.1", "device_name": "sw-test-01"}, args), m
+
+    def test_default_off_equivalence(self):
+        cfg = _native(_port("FortyGigabitEthernet", "1/0/5", _access(30)))
+        reference, m0 = self._check(None, cfg, args=MagicMock())
+        for spare in (None, "", " , "):
+            result, m = self._check(spare, cfg)
+            self.assertEqual(result, reference)
+            self.assertNotIn("spare_in_use", result)
+            m.get.assert_not_called()
+            self.assertEqual(m.get_config.call_args.kwargs["filter"][1], main._EXISTING_CONFIG_FILTER)
+        self.assertEqual(set(reference), {"success", "host", "device_name", "found", "findings", "findings_total"})
+
+    def test_findings_unchanged_when_spare_given(self):
+        cfg = _native(_port("FortyGigabitEthernet", "1/0/5", _access(30)))
+        off, _ = self._check(None, cfg)
+        on, _ = self._check("GigabitEthernet1/0/3", cfg)
+        self.assertEqual({k: v for k, v in on.items() if k != "spare_in_use"}, off)
+        self.assertEqual(on["spare_in_use"], [])
+
+    def test_oper_up_only(self):
+        cfg = _native(_port("GigabitEthernet", "1/3"))
+        result, m = self._check("GigabitEthernet1/3,GigabitEthernet1/4", cfg,
+                                _oper(("GigabitEthernet1/3", "if-oper-state-ready"), ("GigabitEthernet1/4", "if-oper-state-no-pass")))
+        self.assertTrue(result["success"])
+        self.assertEqual(result["spare_in_use"], [{"name": "GigabitEthernet1/3", "reasons": ["oper up"]}])
+        names = [e.text for e in etree.fromstring(m.get.call_args.kwargs["filter"][1]).iter() if etree.QName(e).localname == "name"]
+        self.assertEqual(names, ["GigabitEthernet1/3", "GigabitEthernet1/4"])
+        self.assertEqual(etree.QName(etree.fromstring(m.get.call_args.kwargs["filter"][1])).namespace, _IF_OPER)
+
+    def test_config_only_each_reason(self):
+        cases = [
+            ("description", "<description>uplink</description>", "description"),
+            ("access", _access(40), None),
+            ("trunk", f'<mode xmlns="{_SW}"><trunk/></mode><trunk xmlns="{_SW}"><allowed><vlan><vlans>10,20</vlans></vlan></allowed></trunk>', None),
+            ("channel", '<channel-group xmlns="http://cisco.com/ns/yang/Cisco-IOS-XE-ethernet"><number>5</number></channel-group>', "channel-group 5"),
+            ("ip", "<ip><address><primary><address>192.0.2.9</address><mask>255.255.255.0</mask></primary></address></ip>", "IP address"),
+        ]
+        expected = {
+            "description": ["description"],
+            "access": ["access VLAN 40", "mode access"],
+            "trunk": ["mode trunk", "trunk allowed VLANs 10,20"],
+            "channel": ["channel-group 5"],
+            "ip": ["IP address"],
+        }
+        for label, extra, _ in cases:
+            if label in ("access", "trunk"):
+                port = _port("GigabitEthernet", "1/4", extra)
+            else:
+                port = _port("GigabitEthernet", "1/4", extra=extra)
+            result, _m = self._check("GigabitEthernet1/4", _native(port), _oper(("GigabitEthernet1/4", "if-oper-state-no-pass")))
+            self.assertEqual(result["spare_in_use"], [{"name": "GigabitEthernet1/4", "reasons": expected[label]}], label)
+
+    def test_description_text_never_returned_and_empty_description_ignored(self):
+        result, _ = self._check("GigabitEthernet1/4", _native(_port("GigabitEthernet", "1/4", extra="<description>secret-ish text</description>")))
+        self.assertNotIn("secret-ish", json.dumps(result))
+        result, _ = self._check("GigabitEthernet1/4", _native(_port("GigabitEthernet", "1/4", extra="<description/>")))
+        self.assertEqual(result["spare_in_use"], [])
+
+    def test_access_vlan_1_is_not_in_use(self):
+        sp = f'<access xmlns="{_SW}"><vlan><vlan>1</vlan></vlan></access>'
+        result, _ = self._check("GigabitEthernet1/4", _native(_port("GigabitEthernet", "1/4", sp)))
+        self.assertEqual(result["spare_in_use"], [])
+
+    def test_oper_up_and_config_combine_in_order(self):
+        cfg = _native(_port("GigabitEthernet", "1/4", _access(40), extra="<description>x</description>"))
+        result, _ = self._check("GigabitEthernet1/4", cfg, _oper(("GigabitEthernet1/4", "if-oper-state-ready")))
+        self.assertEqual(result["spare_in_use"][0]["reasons"], ["oper up", "description", "access VLAN 40", "mode access"])
+
+    def test_clean_port(self):
+        cfg = _native(_port("GigabitEthernet", "1/4"))
+        result, _ = self._check("GigabitEthernet1/4", cfg, _oper(("GigabitEthernet1/4", "if-oper-state-no-pass")))
+        self.assertTrue(result["success"])
+        self.assertEqual(result["spare_in_use"], [])
+
+    def test_two_and_three_part_and_other_types(self):
+        cfg = _native(_port("GigabitEthernet", "1/3", extra="<description>a</description>")
+                      + _port("GigabitEthernet", "1/0/3", extra="<description>b</description>")
+                      + _port("TenGigabitEthernet", "1/1/1", extra="<description>c</description>")
+                      + _port("TwentyFiveGigE", "1/0/2", extra="<description>d</description>")
+                      + _port("GigabitEthernet", "1/0/30", extra="<description>e</description>"))
+        spare = "GigabitEthernet1/3, GigabitEthernet1/0/3,TenGigabitEthernet1/1/1,TwentyFiveGigE1/0/2,GigabitEthernet1/0/4"
+        result, _ = self._check(spare, cfg)
+        self.assertEqual([p["name"] for p in result["spare_in_use"]],
+                         ["GigabitEthernet1/3", "GigabitEthernet1/0/3", "TenGigabitEthernet1/1/1", "TwentyFiveGigE1/0/2"])
+
+    def test_port_absent_from_device_is_not_in_use(self):
+        result, _ = self._check("GigabitEthernet9/9/9", _native(_port("GigabitEthernet", "1/0/1", extra="<description>a</description>")))
+        self.assertTrue(result["success"])
+        self.assertEqual(result["spare_in_use"], [])
+
+    def test_oper_read_failure_fails_closed(self):
+        for err in (_make_rpc_error("unknown-namespace"), OSError("boom")):
+            result, _ = self._check("GigabitEthernet1/4", oper_error=err)
+            self.assertFalse(result["success"])
+            self.assertNotIn("spare_in_use", result)
+            self.assertNotIn("found", result)
+
+    def test_oper_unparsable_fails_closed(self):
+        result, _ = self._check("GigabitEthernet1/4", oper_xml="not xml")
+        self.assertFalse(result["success"])
+        self.assertNotIn("spare_in_use", result)
+
+    def test_config_read_failure_fails_closed(self):
+        result, _ = self._check("GigabitEthernet1/4", config_error=_make_rpc_error("access-denied"))
+        self.assertFalse(result["success"])
+        self.assertNotIn("spare_in_use", result)
+
+    def test_bad_name_fails_closed_without_connecting(self):
+        with patch.object(main, "_session") as sess:
+            result = main.existing_config_check({"host": "192.0.2.1"}, _argparse.Namespace(spare_ports="GigabitEthernet1/3,<x/>"))
+        self.assertFalse(result["success"])
+        sess.assert_not_called()
+
+    def test_extended_filter_is_valid_and_keeps_secrets_out(self):
+        _, m = self._check("GigabitEthernet1/4")
+        flt = m.get_config.call_args.kwargs["filter"][1]
+        root = etree.fromstring(flt)
+        names = {etree.QName(e).localname for e in root.iter()}
+        self.assertTrue({"description", "ip", "address"} <= names)
+        self.assertNotIn("<key", flt)
+        self.assertNotIn("password", flt)
+        for name in ("lock", "edit_config", "commit"):
+            getattr(m, name).assert_not_called()
+
+    def test_parser_accepts_spare_ports(self):
+        args = main.build_parser().parse_args(["--op", "netconf-existing-config-check", "--spare_ports", "GigabitEthernet1/3,GigabitEthernet1/4"])
+        self.assertEqual(main._parse_spare_ports(args), ["GigabitEthernet1/3", "GigabitEthernet1/4"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -36,14 +36,14 @@ Each service reads the device from the gateway inventory and returns JSON with `
 
 | Service | What it does | Key inputs | Key outputs |
 |---|---|---|---|
-| `netconf-is-alive` | Checks NETCONF reachability and returns device facts | - | `alive`, `output` (software version), `platform`, `capabilities`, `persist_confirmed_commit` |
+| `netconf-is-alive` | Checks NETCONF reachability and returns device facts | optional `check_tacacs` (`true`/`1`/`yes`) | `alive`, `output` (software version), `platform`, `capabilities`, `persist_confirmed_commit`; with `check_tacacs` also `tacacs` |
 | `netconf-get-config` | Reads running or candidate config as XML | `source`, `filter` | `config` |
 | `netconf-preview-config` | Stages `config_xml` in the candidate, diffs it against running, then discards it. Never commits | `config_xml` (or `config_xml_parts` + `config_xml_part_2..40`), `force_discard`, `diff`, `lock_timeout`, `payload_check_only` | `diff`, `diff_rows`, `diff_stats`, `running_hash`, `preview_mode`, `timings` |
 | `netconf-send-config-xml` | Pushes `config_xml` (lock, edit, validate, commit) | `config_xml` (or `config_xml_parts` + `config_xml_part_2..40`), `expect_running_hash`, `confirm_timeout`, `lock_timeout`, `payload_check_only` | `commit`, `confirmed_commit`, `drift_check`; with `confirm_timeout` also `persist_id`, `confirm_deadline_utc` |
 | `netconf-confirm-commit` | Makes a pending confirmed commit permanent | `persist_id` | `success` |
 | `netconf-cancel-commit` | Rolls a pending confirmed commit back now | `persist_id` | `success`, `rolled_back` |
 | `netconf-save-config` | Copies running to startup (write memory) | - | `method` |
-| `netconf-existing-config-check` | Read-only: does the device already carry configuration? (IOS XE only) | - | `found`, `findings` (at most 20), `findings_total` |
+| `netconf-existing-config-check` | Read-only: does the device already carry configuration? (IOS XE only) | optional `spare_ports` (comma-separated interface names) | `found`, `findings` (at most 20), `findings_total`; with `spare_ports` also `spare_in_use` |
 
 ## Typical flow
 
@@ -96,6 +96,20 @@ Each service reads the device from the gateway inventory and returns JSON with `
   refuses too. A config without native interface entries (for example NX-OS) skips the read.
 - **Existing-config check.** `netconf-existing-config-check` returns only short finding
   lines, never config text or keys.
+- **TACACS check (optional).** With `check_tacacs=true`, `netconf-is-alive` does one extra
+  read-only `<get>` of `aaa-data/aaa-tacacs-stats` (Cisco-IOS-XE-aaa-oper) and adds
+  `tacacs: {answered, servers: [{group, address, port, messages_sent, messages_received,
+  connection_timeouts, connection_failures}], reason}`. `answered` is true when any server
+  has `messages_received > 0`. Any problem (read error, empty reply, NX-OS, parse error)
+  gives `answered=false` with a plain `reason`; it never changes `success` or `alive`. If the
+  login fails, no read is attempted and the `tacacs` key is absent. Off by default.
+- **Spare-port check (optional).** With `spare_ports="GigabitEthernet1/3,GigabitEthernet1/4"`,
+  `netconf-existing-config-check` adds `spare_in_use: [{name, reasons}]` for each listed port
+  that is oper-up (Cisco-IOS-XE-interfaces-oper) or has a description, an access VLAN other
+  than 1, a switchport mode, trunk allowed VLANs, a channel-group or an IPv4 address in
+  running config (`[]` = none in use; a name the device does not have is not listed). If
+  either read fails, the whole call returns `success=false`. Only presence is read, never
+  description text or secrets. `found`/`findings` are unchanged. Off by default.
 - **`preview_mode`** is always present. `device-rendered` is the device's own CLI text
   (IOS XE 17.15.5-class images). `xml-diff` is a structural XML diff (NX-OS, and IOS XE
   images without the render RPC).

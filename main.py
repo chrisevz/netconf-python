@@ -324,6 +324,62 @@ def _fast_preview_allowed(m, platform: str) -> bool:
     return bool(found) and f"{found.group(1)}.{found.group(2)}" in FAST_PREVIEW_IOSXE_TRAINS
 
 
+_AAA_OPER_NS = "http://cisco.com/ns/yang/Cisco-IOS-XE-aaa-oper"
+_TACACS_STATS_FILTER = f'<aaa-data xmlns="{_AAA_OPER_NS}"><aaa-tacacs-stats/></aaa-data>'
+
+
+def _flag_on(args, name) -> bool:
+    """An optional true/false input: only the strings true/1/yes (any case) or a real True
+    switch it on. Absent, empty or anything else = off."""
+    val = getattr(args, name, None)
+    if isinstance(val, bool):
+        return val
+    return isinstance(val, str) and val.strip().lower() in ("true", "1", "yes")
+
+
+def _int_or(value, default):
+    try:
+        return int((value or "").strip())
+    except (ValueError, AttributeError):
+        return default
+
+
+def _tacacs_check(m, platform: str) -> dict:
+    """Read-only <get> of the TACACS server counters. Fails closed: every problem is
+    answered=False with a plain reason, never an exception."""
+    def closed(reason, servers=None):
+        return {"answered": False, "servers": servers or [], "reason": reason}
+    if platform == "nxos":
+        return closed("the TACACS check is not supported on NX-OS")
+    try:
+        reply = m.get(filter=("subtree", _TACACS_STATS_FILTER))
+        tree = _etree.fromstring(reply.data_xml.encode())
+        servers = []
+        for entry in tree.iter():
+            if _ln(entry) != "aaa-tacacs-stats":
+                continue
+            leaf = lambda n: _text((_kids(entry, n) or [None])[0])
+            servers.append({
+                "group": leaf("group-name"),
+                "address": leaf("tacacs-server-address"),
+                "port": _int_or(leaf("port"), None),
+                "messages_sent": _int_or(leaf("messages-sent"), 0),
+                "messages_received": _int_or(leaf("messages-received"), 0),
+                "connection_timeouts": _int_or(leaf("connection-timeouts"), 0),
+                "connection_failures": _int_or(leaf("connection-failures"), 0),
+            })
+    except RPCError as e:
+        return closed(f"the switch refused the TACACS statistics read ({str(e)[:150]})")
+    except Exception as e:
+        return closed(f"could not read the TACACS statistics ({str(e)[:150]})")
+    if not servers:
+        return closed("no TACACS statistics returned by the device")
+    if any(s["messages_received"] > 0 for s in servers):
+        return {"answered": True, "servers": servers, "reason": None}
+    timeouts = sum(s["connection_timeouts"] for s in servers)
+    return closed(f"the switch has TACACS servers but none answered (timeouts: {timeouts})", servers)
+
+
 def is_alive(conn, args) -> dict:
     device_name = conn.get("device_name") or conn["host"]
     try:
@@ -370,6 +426,9 @@ def is_alive(conn, args) -> dict:
             }
             if version_error is not None:
                 result["version_error"] = version_error
+            if _flag_on(args, "check_tacacs"):
+                # Never changes success/alive. Not attempted when the login failed (key absent).
+                result["tacacs"] = _tacacs_check(m, platform)
             return result
     except (AuthenticationError, SSHError) as e:
         return {"success": False, "alive": False, "host": conn["host"], "device_name": device_name,
@@ -1494,6 +1553,12 @@ _EXISTING_CONFIG_FILTER = (
 
 _FINDINGS_MAX = 20
 
+# Spare-port check (optional spare_ports input). Only these extra leaves are read for it: the description
+# (presence only, its text never leaves) and the IPv4 address subtree.
+_SPARE_EXTRA = "<description/><ip><address/></ip>"
+_INTERFACES_OPER_NS = "http://cisco.com/ns/yang/Cisco-IOS-XE-interfaces-oper"
+_SPARE_NAME_RE = re.compile(r"^([A-Za-z][A-Za-z-]*)(\d[\d/.:]*)$")
+
 
 def _ln(el) -> str:
     return _etree.QName(el).localname if isinstance(el.tag, str) else ""
@@ -1505,6 +1570,28 @@ def _kids(el, name):
 
 def _text(el) -> str:
     return (el.text or "").strip() if el is not None else ""
+
+
+def _switchport_notes(port) -> list:
+    """Access VLAN (not 1), mode, trunk allowed list and channel-group of one port element."""
+    notes = []
+    for sw in port.iter():
+        if _ln(sw) != "switchport":
+            continue
+        for vlan in sw.xpath("./*[local-name()='access']/*[local-name()='vlan']/*[local-name()='vlan']"):
+            if _text(vlan) and _text(vlan) != "1":
+                notes.append(f"access VLAN {_text(vlan)}")
+        for mode in _kids(sw, "mode"):
+            for m_ in mode:
+                if _ln(m_) in ("access", "trunk"):
+                    notes.append(f"mode {_ln(m_)}")
+        for allowed in sw.xpath("./*[local-name()='trunk']/*[local-name()='allowed']"):
+            vlans = [_text(v) for v in allowed.iter() if _ln(v) == "vlans" and _text(v)]
+            notes.append(f"trunk allowed VLANs {','.join(vlans)}" if vlans else "trunk allowed VLANs")
+    for group in _kids(port, "channel-group"):
+        numbers = [_text(n) for n in _kids(group, "number")]
+        notes.append(f"channel-group {numbers[0]}" if numbers and numbers[0] else "channel-group")
+    return list(dict.fromkeys(notes))   # the device returns the new and the legacy switchport tree
 
 
 def _interface_findings(native) -> list:
@@ -1525,27 +1612,58 @@ def _interface_findings(native) -> list:
             vrfs = [_text(f) for v in _kids(port, "vrf") for f in _kids(v, "forwarding")]
             if name == "GigabitEthernet0/0" or "Mgmt-vrf" in vrfs:
                 continue
-            notes = []
-            for sw in port.iter():
-                if _ln(sw) != "switchport":
-                    continue
-                for vlan in sw.xpath("./*[local-name()='access']/*[local-name()='vlan']/*[local-name()='vlan']"):
-                    if _text(vlan) and _text(vlan) != "1":
-                        notes.append(f"access VLAN {_text(vlan)}")
-                for mode in _kids(sw, "mode"):
-                    for m_ in mode:
-                        if _ln(m_) in ("access", "trunk"):
-                            notes.append(f"mode {_ln(m_)}")
-                for allowed in sw.xpath("./*[local-name()='trunk']/*[local-name()='allowed']"):
-                    vlans = [_text(v) for v in allowed.iter() if _ln(v) == "vlans" and _text(v)]
-                    notes.append(f"trunk allowed VLANs {','.join(vlans)}" if vlans else "trunk allowed VLANs")
-            for group in _kids(port, "channel-group"):
-                numbers = [_text(n) for n in _kids(group, "number")]
-                notes.append(f"channel-group {numbers[0]}" if numbers and numbers[0] else "channel-group")
-            notes = list(dict.fromkeys(notes))   # the device returns the new and the legacy switchport tree
+            notes = _switchport_notes(port)
             if notes:
                 findings.append(f"{name}: {', '.join(notes)}")
     return findings
+
+
+def _parse_spare_ports(args):
+    """The spare_ports input as a de-duplicated list of names, or [] (= feature off)."""
+    raw = getattr(args, "spare_ports", None)
+    if not isinstance(raw, str):
+        return []
+    return list(dict.fromkeys(p.strip() for p in raw.split(",") if p.strip()))
+
+
+def _spare_config_filter() -> str:
+    """The existing narrow filter plus description and IPv4 address on every physical port."""
+    return _EXISTING_CONFIG_FILTER.replace("<switchport-config/>", "<switchport-config/>" + _SPARE_EXTRA)
+
+
+def _spare_config_reasons(native) -> dict:
+    """{lower-case full port name: [reason, ...]} from running config. Native interface elements are split by
+    type (<GigabitEthernet><name>1/0/3</name>), so the full name is type + name."""
+    out = {}
+    for interface in _kids(native, "interface"):
+        for port in interface:
+            kind = _ln(port)
+            if kind not in _CHECK_PHYSICAL_TYPES and kind != "Port-channel":
+                continue
+            name = f"{kind}{_text((_kids(port, 'name') or [None])[0])}"
+            reasons = []
+            if any(_text(d) for d in _kids(port, "description")):
+                reasons.append("description")
+            reasons += _switchport_notes(port)
+            if port.xpath("./*[local-name()='ip']/*[local-name()='address']/*"):
+                reasons.append("IP address")
+            out.setdefault(name.lower(), [])
+            out[name.lower()] += [r for r in reasons if r not in out[name.lower()]]
+    return out
+
+
+def _spare_oper_up(m, names) -> set:
+    """Lower-case names of the given ports whose oper-status is if-oper-state-ready. Raises on any read problem."""
+    wanted = "".join(f"<interface><name>{_xml_escape(n)}</name><oper-status/></interface>" for n in names)
+    reply = m.get(filter=("subtree", f'<interfaces xmlns="{_INTERFACES_OPER_NS}">{wanted}</interfaces>'))
+    tree = _etree.fromstring(reply.data_xml.encode())
+    up = set()
+    for entry in tree.iter():
+        if _ln(entry) != "interface":
+            continue
+        if _text((_kids(entry, "oper-status") or [None])[0]) == "if-oper-state-ready":
+            up.add(_text((_kids(entry, "name") or [None])[0]).lower())
+    return up
 
 
 def _aaa_findings(native) -> list:
@@ -1578,14 +1696,24 @@ def existing_config_check(conn, args) -> dict:
     `found` is True when anything above exists; `findings` is capped, with the
     full count in `findings_total`. IOS XE only."""
     device_name = conn.get("device_name") or conn["host"]
+    spare = _parse_spare_ports(args)
+    up = set()
     try:
+        bad = [n for n in spare if not _SPARE_NAME_RE.match(n)]
+        if bad:
+            return {"success": False, "host": conn["host"], "device_name": device_name,
+                    "error": f"spare_ports has a name that is not an interface name: {bad[0][:60]!r}",
+                    "error_type": "InvalidInput"}
         with _session(conn) as m:
             if _detect_platform(m) == "nxos":
                 return {"success": False, "host": conn["host"], "device_name": device_name,
                         "error": "existing-config check is not supported on NX-OS",
                         "error_type": "NotSupported"}
-            reply = m.get_config(source="running", filter=("subtree", _EXISTING_CONFIG_FILTER))
+            reply = m.get_config(source="running",
+                                 filter=("subtree", _spare_config_filter() if spare else _EXISTING_CONFIG_FILTER))
             tree = _etree.fromstring(reply.data_xml.encode())
+            if spare:
+                up = _spare_oper_up(m, spare)
     except RPCError as e:
         return _rpc_failure(conn, device_name, e)
     except Exception as e:
@@ -1602,9 +1730,21 @@ def existing_config_check(conn, args) -> dict:
     channels = sorted((f for f in interfaces if f.startswith("Port-channel")), key=natural)
     ports = sorted((f for f in interfaces if not f.startswith("Port-channel")), key=natural)
     findings = aaa + tacacs + channels + ports
-    return {"success": True, "host": conn["host"], "device_name": device_name,
-            "found": bool(findings), "findings": findings[:_FINDINGS_MAX],
-            "findings_total": len(findings)}
+    result = {"success": True, "host": conn["host"], "device_name": device_name,
+              "found": bool(findings), "findings": findings[:_FINDINGS_MAX],
+              "findings_total": len(findings)}
+    if spare:
+        configured = {}
+        for native in tree.iter():
+            if _ln(native) == "native":
+                configured.update(_spare_config_reasons(native))
+        in_use = []
+        for name in spare:
+            reasons = (["oper up"] if name.lower() in up else []) + configured.get(name.lower(), [])
+            if reasons:
+                in_use.append({"name": name, "reasons": reasons})
+        result["spare_in_use"] = in_use
+    return result
 
 
 _DISPATCH = {
@@ -1748,6 +1888,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--persist_id", "--persist-id", dest="persist_id", default=None,
                         help="netconf-confirm-commit / netconf-cancel-commit — the persist_id "
                              "returned by the netconf-send-config-xml call that started the confirmed commit.")
+    parser.add_argument("--check_tacacs", "--check-tacacs", dest="check_tacacs", nargs="?", const=True,
+                        default=None,
+                        help="Default false. netconf-is-alive only — also read the TACACS server counters "
+                             "and add a tacacs result (answered, servers, reason).")
+    parser.add_argument("--spare_ports", "--spare-ports", dest="spare_ports", default=None,
+                        help="netconf-existing-config-check only — comma-separated interface names; adds "
+                             "spare_in_use (which of them are oper-up or carry config).")
     parser.add_argument("--source", "--datastore", dest="source", default=None)
     parser.add_argument("--filter", default=None)
     return parser

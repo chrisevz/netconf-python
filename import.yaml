@@ -21,6 +21,21 @@ decorators:
           default: 90
       additionalProperties: true
 
+  - name: netconf-is-alive-input
+    schema:
+      $schema: https://json-schema.org/draft/2020-12/schema
+      title: netconf-is-alive inputs
+      type: object
+      properties:
+        check_tacacs:
+          description: Optional. "true" also reads the switch's TACACS server counters and adds a tacacs result (answered, servers, reason). Empty or absent = off, result unchanged.
+          type: string
+        timeout:
+          description: Seconds to wait for the NETCONF connection/RPC reply. Defaults to 90.
+          type: integer
+          default: 90
+      additionalProperties: true
+
   - name: netconf-get-config-input
     schema:
       $schema: https://json-schema.org/draft/2020-12/schema
@@ -419,6 +434,9 @@ decorators:
       title: netconf-existing-config-check inputs
       type: object
       properties:
+        spare_ports:
+          description: Optional. Comma-separated interface names (for example GigabitEthernet1/3,GigabitEthernet1/4). Adds spare_in_use to the result, listing each of those ports that is oper-up or carries config. Empty or absent = off, result unchanged.
+          type: string
         timeout:
           description: Seconds to wait for the NETCONF connection/RPC reply. Defaults to 90.
           type: integer
@@ -432,9 +450,10 @@ services:
       NETCONF reachability check and device facts. Platforms: IOS XE and NX-OS.
       Opens a NETCONF session and returns alive, software version, detected
       platform (iosxe, nxos or unknown) and the device's advertised capabilities.
+      Optional check_tacacs=true adds a read-only tacacs result (IOS XE).
     repository: netconf-python
     filename: main.py
-    decorator: netconf-common-input
+    decorator: netconf-is-alive-input
     runtime:
       env:
         NETCONF_OP: netconf-is-alive
@@ -514,6 +533,7 @@ services:
       only; NX-OS returns error_type=NotSupported. One get-config of running with
       a narrow filter; no lock, no candidate. Returns only found, findings (short
       lines, capped) and findings_total, never the raw config or any key.
+      Optional spare_ports (comma-separated names) adds spare_in_use.
     repository: netconf-python
     filename: main.py
     decorator: netconf-existing-config-check-input
