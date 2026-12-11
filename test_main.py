@@ -2292,3 +2292,380 @@ class SparePortsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VlanRangesTests(unittest.TestCase):
+    def test_ranges(self):
+        self.assertEqual(main._vlan_ranges({1, 40, 998, 999}), "1,40,998-999")
+        self.assertEqual(main._vlan_ranges(set(range(1, 4095)) - {1}), "2-4094")
+        self.assertEqual(main._vlan_ranges(set(range(1, 4095)) - {40}), "1-39,41-4094")
+        self.assertEqual(main._vlan_ranges({5}), "5")
+        self.assertEqual(main._vlan_ranges(set()), "")
+
+
+class CliLineAllowListTests(unittest.TestCase):
+    def _ok(self, text):
+        return main._validate_cli_lines(text)
+
+    def test_accepts(self):
+        for text in ("spanning-tree vlan 1-4094 priority 28672",
+                     "spanning-tree vlan 1,40,999 priority 24576",
+                     "spanning-tree vlan 5 priority 0",
+                     "spanning-tree vlan 1 priority 61440",
+                     "no spanning-tree vlan 1-4094 priority"):
+            self.assertTrue(self._ok(text)[0], text)
+
+    def test_normalizes_whitespace_and_crlf(self):
+        ok, lines, _p, mode, _o = self._ok("  spanning-tree   vlan 1-10  priority  4096 \r\n\r\nspanning-tree vlan 20 priority 8192\r\n")
+        self.assertTrue(ok)
+        self.assertEqual(lines, ["spanning-tree vlan 1-10 priority 4096", "spanning-tree vlan 20 priority 8192"])
+        self.assertEqual(mode, "apply")
+
+    def test_refuses(self):
+        bad = ["spanning-tree vlan 0 priority 4096", "spanning-tree vlan 4095 priority 4096",
+               "spanning-tree vlan 01 priority 4096", "spanning-tree vlan 10-5 priority 4096",
+               "spanning-tree vlan 1-4095 priority 4096",
+               "spanning-tree vlan 1 priority 28000", "spanning-tree vlan 1 priority 65536",
+               "spanning-tree vlan 1 priority -4096", "spanning-tree vlan 1 priority 04096",
+               "spanning-tree vlan 1 priority",
+               "no spanning-tree vlan 1 priority 28672",
+               "spanning-tree vlan-deprecated 1 priority 28672",
+               "spanning-tree vlan 1 priority 28672 extra",
+               "spanning-tree vlan 1 priority 28672;",
+               "spanning-tree vlan 1 priority 28672; reload",
+               "spanning-tree vlan 1, 2 priority 4096",
+               "spanning-tree mode rapid-pvst", "reload"]
+        for text in bad:
+            self.assertFalse(self._ok(text)[0], text)
+
+    def test_whole_request_refused_when_one_line_bad(self):
+        ok, _l, _p, _m, off = self._ok("spanning-tree vlan 1 priority 4096\nreload")
+        self.assertFalse(ok)
+        self.assertEqual(off, ["reload"])
+
+    def test_empty_too_many_too_long_mixed(self):
+        self.assertFalse(self._ok("  \n \r\n")[0])
+        self.assertFalse(self._ok("\n".join(f"spanning-tree vlan {i} priority 4096" for i in range(1, 22)))[0])
+        self.assertTrue(self._ok("\n".join(f"spanning-tree vlan {i} priority 4096" for i in range(1, 21)))[0])
+        self.assertFalse(self._ok("spanning-tree vlan " + ",".join(["1"] * 100) + " priority 4096")[0])
+        self.assertFalse(self._ok("spanning-tree vlan 1 priority 4096\nno spanning-tree vlan 1 priority")[0])
+
+
+class SendCliLinesTests(unittest.TestCase):
+    CONN = {"host": "192.0.2.10", "device_name": "sw-test", "port": 830, "user": "u", "password": "p",
+            "timeout": 120, "lock_timeout": 0, "lock_poll_interval": 0.0}
+    LINE = "spanning-tree vlan 1-3 priority 28672"
+    UNDO = "no spanning-tree vlan 1-3 priority"
+
+    @staticmethod
+    def _stp(pairs):
+        body = "".join(f"<stp-detail><instance>{n}</instance><bridge-priority>{p}</bridge-priority></stp-detail>"
+                       for n, p in pairs)
+        r = MagicMock()
+        r.data_xml = ('<data xmlns="urn:ietf:params:xml:ns:netconf:base:1.0">'
+                      f'<stp-details xmlns="http://cisco.com/ns/yang/Cisco-IOS-XE-spanning-tree-oper">{body}</stp-details></data>')
+        return r
+
+    @staticmethod
+    def _rpc_reply(result="", error_string=None, error_tag=None, error_code=None, lineno=None):
+        extra = "".join(f"<{k}>{v}</{k}>" for k, v in (("error-string", error_string), ("error-tag", error_tag),
+                                                       ("error-code", error_code), ("lineno", lineno))
+                        if v is not None)
+        r = MagicMock()
+        r.xml = ('<rpc-reply xmlns="urn:ietf:params:xml:ns:netconf:base:1.0">'
+                 f'<result xmlns="http://cisco.com/ns/yang/Cisco-IOS-XE-cli-rpc">{result}</result>{extra}</rpc-reply>')
+        return r
+
+    def _mgr(self, gets=(), dispatch=None, caps=None, lock_error=None):
+        m = MagicMock()
+        m.server_capabilities = caps if caps is not None else [IOSXE_CAP]
+        m.get.side_effect = list(gets)
+        m.dispatch.side_effect = dispatch if dispatch is not None else [self._rpc_reply("")]
+        if lock_error:
+            m.lock.side_effect = lock_error
+        return m
+
+    def _run(self, lines, m1, m2=None, conn=None, sleeps=None):
+        sessions = []
+        for m in (m1, m2):
+            if m is not None:
+                s = MagicMock()
+                s.__enter__.return_value = m
+                sessions.append(s)
+        args = MagicMock()
+        args.cli_lines = lines
+        with patch.object(main, "_session", side_effect=sessions) as sess, \
+                patch.object(main.time, "sleep") as slp:
+            result = main.send_cli_lines(conn or dict(self.CONN), args)
+        return result, sess, slp
+
+    def _sent_xml(self, m):
+        return etree.tostring(m.dispatch.call_args[0][0]).decode()
+
+    # --- refusals before connecting
+    def test_not_allowed_never_connects(self):
+        args = MagicMock()
+        args.cli_lines = "no spanning-tree vlan 1 priority 28672"
+        with patch.object(main, "_session") as sess, patch.object(main, "_connect") as conn:
+            result = main.send_cli_lines(dict(self.CONN), args)
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error_type"], "LineNotAllowed")
+        self.assertFalse(result["sent"])
+        self.assertEqual(result["offending_lines"], ["no spanning-tree vlan 1 priority 28672"])
+        sess.assert_not_called()
+        conn.assert_not_called()
+
+    def test_mixed_apply_and_undo_refused(self):
+        m = self._mgr()
+        result, sess, _ = self._run(self.LINE + "\n" + self.UNDO, m)
+        self.assertEqual(result["error_type"], "LineNotAllowed")
+        sess.assert_not_called()
+
+    def test_nxos_refused(self):
+        m = self._mgr(caps=["http://cisco.com/ns/yang/cisco-nx-os-device?module=x"])
+        result, _, _ = self._run(self.LINE, m)
+        self.assertEqual(result["error_type"], "CliRpcUnsupported")
+        self.assertFalse(result["sent"])
+        m.dispatch.assert_not_called()
+
+    def test_rpc_unknown_element_means_unsupported_not_sent(self):
+        m = self._mgr(gets=[self._stp([])], dispatch=[_make_rpc_error("unknown-element")])
+        result, _, _ = self._run(self.LINE, m)
+        self.assertEqual(result["error_type"], "CliRpcUnsupported")
+        self.assertFalse(result["sent"])
+
+    def test_lock_denied_refuses(self):
+        m = self._mgr(lock_error=_make_rpc_error("lock-denied"))
+        result, _, _ = self._run(self.LINE, m)
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error_type"], "CandidateLocked")
+        self.assertFalse(result["sent"])
+        m.dispatch.assert_not_called()
+        m.get.assert_not_called()
+
+    # --- apply flow
+    def _apply_ok(self, before, after, lines=None, **kw):
+        m1 = self._mgr(gets=[self._stp(before)], **kw)
+        m2 = self._mgr(gets=[self._stp(after)] if not isinstance(after, list) or not after or
+                       not isinstance(after[0], MagicMock) else after)
+        return m1, m2
+
+    def test_lock_released_before_rpc_and_xml_exact(self):
+        m1, m2 = self._apply_ok([("VLAN0001", "32769")], [("VLAN0001", "28673")])
+        result, _, _ = self._run("spanning-tree vlan 1-3 priority 28672\r\n", m1, m2)
+        self.assertTrue(result["success"], result)
+        names = [c[0] for c in m1.mock_calls if c[0] in ("lock", "unlock", "dispatch", "get")]
+        self.assertEqual(names, ["lock", "unlock", "get", "dispatch"])
+        xml = self._sent_xml(m1)
+        self.assertIn("<config-clis>spanning-tree vlan 1-3 priority 28672</config-clis>", xml)
+        self.assertIn("<timeout>120</timeout>", xml)
+        self.assertIn("http://cisco.com/ns/yang/Cisco-IOS-XE-cli-rpc", xml)
+        self.assertEqual(result["mode"], "apply")
+        self.assertTrue(result["sent"])
+        self.assertEqual(result["lines_sent"], [self.LINE])
+        self.assertEqual(result["undo_lines"], [self.UNDO])
+        self.assertEqual(result["before"], {"checked_instances": 1, "wanted": "", "default": "1"})
+        self.assertTrue(result["verified"])
+        for k in ("lock_check_s", "send_s", "verify_s", "before_s", "fresh_session_s"):
+            self.assertIn(k, result["timings"])
+
+    def test_timeout_clamped(self):
+        for given, expect in ((5, 10), (5000, 1800), (300, 300)):
+            m1, m2 = self._apply_ok([], [])
+            self._run(self.LINE, m1, m2, conn=dict(self.CONN, timeout=given))
+            self.assertIn(f"<timeout>{expect}</timeout>", self._sent_xml(m1))
+
+    def test_multiple_lines_joined_with_newline(self):
+        m1, m2 = self._apply_ok([], [])
+        self._run("spanning-tree vlan 1 priority 4096\nspanning-tree vlan 2 priority 8192", m1, m2)
+        self.assertIn("<config-clis>spanning-tree vlan 1 priority 4096\nspanning-tree vlan 2 priority 8192</config-clis>",
+                      self._sent_xml(m1))
+
+    def test_parser_percent_line_is_refused(self):
+        m1 = self._mgr(gets=[self._stp([])], dispatch=[self._rpc_reply("ok\n% Invalid input detected")])
+        result, _, _ = self._run(self.LINE, m1)
+        self.assertEqual(result["error_type"], "CliLineRefused")
+        self.assertTrue(result["sent"])
+        self.assertTrue(result["may_be_partly_applied"])
+        self.assertEqual(result["undo_lines"], [self.UNDO])
+
+    def test_error_string_tag_code_refused(self):
+        for kw in ({"error_string": "bad"}, {"error_tag": "x"}, {"error_code": "3"}):
+            m1 = self._mgr(gets=[self._stp([])], dispatch=[self._rpc_reply("", lineno="1", **kw)])
+            result, _, _ = self._run(self.LINE, m1)
+            self.assertEqual(result["error_type"], "CliLineRefused", kw)
+            self.assertEqual(result["lineno"], "1")
+        m1, m2 = self._apply_ok([], [])
+        m1.dispatch.side_effect = [self._rpc_reply("", error_code="0")]
+        self.assertTrue(self._run(self.LINE, m1, m2)[0]["success"])
+
+    def test_device_result_truncated(self):
+        m1, m2 = self._apply_ok([], [])
+        m1.dispatch.side_effect = [self._rpc_reply("a" * 5000)]
+        self.assertEqual(len(self._run(self.LINE, m1, m2)[0]["device_result"]), 2000)
+
+    def test_rpc_error_failure_sent_true(self):
+        m1 = self._mgr(gets=[self._stp([])], dispatch=[_make_rpc_error("operation-failed")])
+        result, _, _ = self._run(self.LINE, m1)
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error_type"], "RPCError")
+        self.assertTrue(result["sent"])
+        self.assertTrue(result["may_be_partly_applied"])
+        self.assertEqual(result["undo_lines"], [self.UNDO])
+
+    def test_other_exception_sent_flag(self):
+        m1 = self._mgr(gets=[self._stp([])], dispatch=[OSError("boom")])
+        result, _, _ = self._run(self.LINE, m1)
+        self.assertEqual(result["error_type"], "OSError")
+        self.assertTrue(result["sent"])
+        m1 = self._mgr()
+        m1.lock.side_effect = OSError("down")
+        result, _, _ = self._run(self.LINE, m1)
+        self.assertFalse(result["sent"])
+
+    # --- before state
+    def test_before_custom_refused(self):
+        m1 = self._mgr(gets=[self._stp([("VLAN0001", "4097"), ("VLAN0002", "32770")])])
+        result, _, _ = self._run(self.LINE, m1)
+        self.assertEqual(result["error_type"], "StpPriorityAlreadyCustom")
+        self.assertFalse(result["sent"])
+        self.assertEqual(result["instances"], [{"vlan": 1, "reported": "4097"}])
+        m1.dispatch.assert_not_called()
+
+    def test_before_unreadable_refused(self):
+        m1 = self._mgr(gets=[_make_rpc_error("operation-failed")])
+        result, _, _ = self._run(self.LINE, m1)
+        self.assertEqual(result["error_type"], "StpBeforeStateUnreadable")
+        self.assertFalse(result["sent"])
+        m1.dispatch.assert_not_called()
+
+    def test_already_applied_sends_nothing(self):
+        m1 = self._mgr(gets=[self._stp([("VLAN0001", "28673"), ("VLAN0002", "28672"), ("VLAN0099", "32867")])])
+        result, sess, _ = self._run(self.LINE, m1)
+        self.assertTrue(result["success"])
+        self.assertTrue(result["already_applied"])
+        self.assertFalse(result["sent"])
+        self.assertEqual(result["undo_lines"], [])
+        self.assertEqual(result["before"]["wanted"], "1-2")
+        m1.dispatch.assert_not_called()
+        self.assertEqual(sess.call_count, 1)
+
+    def test_undo_lines_skip_already_wanted(self):
+        m1, m2 = self._apply_ok([("VLAN0002", "28674"), ("VLAN0003", "32771")],
+                                [("VLAN0002", "28674"), ("VLAN0003", "28675")])
+        result, _, _ = self._run(self.LINE, m1, m2)
+        self.assertTrue(result["success"], result)
+        self.assertEqual(result["undo_lines"], ["no spanning-tree vlan 1,3 priority"])
+        self.assertEqual(result["before"]["wanted"], "2")
+        self.assertEqual(result["before"]["default"], "3")
+
+    def test_undo_lines_last_line_wins(self):
+        m1, m2 = self._apply_ok([], [])
+        result, _, _ = self._run("spanning-tree vlan 1-4 priority 4096\nspanning-tree vlan 3-6 priority 8192", m1, m2)
+        self.assertEqual(result["undo_lines"], ["no spanning-tree vlan 1-2 priority", "no spanning-tree vlan 3-6 priority"])
+
+    def test_last_line_wins_in_verify(self):
+        text = "spanning-tree vlan 1-2 priority 4096\nspanning-tree vlan 2 priority 8192"
+        m1, m2 = self._apply_ok([], [("VLAN0001", "4097"), ("VLAN0002", "8194")])
+        result, _, _ = self._run(text, m1, m2)
+        self.assertTrue(result["success"], result)
+        self.assertEqual(result["checked_instances"], 2)
+        m1 = self._mgr(gets=[self._stp([])])
+        bad = self._stp([("VLAN0001", "4097"), ("VLAN0002", "4098")])
+        m2 = self._mgr(gets=[bad, bad, bad])
+        result, _, _ = self._run(text, m1, m2)
+        self.assertEqual(result["error_type"], "StpPriorityNotApplied")
+
+    # --- verify
+    def test_verify_accepts_p_and_p_plus_vid(self):
+        m1, m2 = self._apply_ok([], [("VLAN0001", "28672"), ("VLAN0002", "28674"), ("VLAN0500", "1")])
+        result, _, _ = self._run(self.LINE, m1, m2)
+        self.assertTrue(result["success"], result)
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["checked_instances"], 2)
+
+    def test_verify_mismatch_retries_then_fails(self):
+        m1 = self._mgr(gets=[self._stp([])])
+        bad = self._stp([("VLAN0001", "32769")])
+        m2 = self._mgr(gets=[bad, bad, bad])
+        result, _, slp = self._run(self.LINE, m1, m2)
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error_type"], "StpPriorityNotApplied")
+        self.assertTrue(result["sent"])
+        self.assertEqual(m2.get.call_count, 3)
+        self.assertEqual(slp.call_count, 2)
+        self.assertEqual(result["mismatches"], [{"vlan": 1, "reported": "32769", "expected": 28672}])
+        self.assertEqual(result["undo_lines"], [self.UNDO])
+
+    def test_verify_settles_on_retry(self):
+        m1 = self._mgr(gets=[self._stp([])])
+        m2 = self._mgr(gets=[self._stp([("VLAN0001", "32769")]), self._stp([("VLAN0001", "28673")])])
+        result, _, slp = self._run(self.LINE, m1, m2)
+        self.assertTrue(result["success"])
+        self.assertEqual(slp.call_count, 1)
+
+    def test_zero_instances(self):
+        m1, m2 = self._apply_ok([], [("VLAN0900", "32768")])
+        result, _, _ = self._run(self.LINE, m1, m2)
+        self.assertTrue(result["success"])
+        self.assertEqual(result["checked_instances"], 0)
+        self.assertFalse(result["verified"])
+        self.assertEqual(result["verify_note"], "no active STP instance in the sent VLAN range to check")
+
+    def test_oper_read_error_keeps_success(self):
+        m1 = self._mgr(gets=[self._stp([])])
+        m2 = self._mgr(gets=[_make_rpc_error("operation-failed")])
+        result, _, _ = self._run(self.LINE, m1, m2)
+        self.assertTrue(result["success"])
+        self.assertFalse(result["verified"])
+        self.assertIn("verify_error", result)
+
+    def test_fresh_session_opened_twice_via_manager_connect(self):
+        def mk(gets):
+            m = self._mgr(gets=gets)
+            m.timeout = 90
+            m.connected = True
+            return m
+        m1, m2 = mk([self._stp([])]), mk([self._stp([("VLAN0001", "28673")])])
+        args = MagicMock()
+        args.cli_lines = self.LINE
+        with patch.object(main.manager, "connect", side_effect=[m1, m2]) as c:
+            result = main.send_cli_lines(dict(self.CONN), args)
+        self.assertEqual(c.call_count, 2)
+        self.assertTrue(result["success"], result)
+
+    def test_fresh_connect_failure(self):
+        m1 = self._mgr(gets=[self._stp([])])
+        s1 = MagicMock()
+        s1.__enter__.return_value = m1
+        s2 = MagicMock()
+        s2.__enter__.side_effect = OSError("unreachable")
+        args = MagicMock()
+        args.cli_lines = self.LINE
+        with patch.object(main, "_session", side_effect=[s1, s2]):
+            result = main.send_cli_lines(dict(self.CONN), args)
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error_type"], "DeviceUnreachableAfterChange")
+        self.assertTrue(result["sent"])
+        self.assertEqual(result["undo_lines"], [self.UNDO])
+
+    # --- undo mode
+    def test_undo_mode_verify_default(self):
+        m1 = self._mgr()
+        m2 = self._mgr(gets=[self._stp([("VLAN0001", "32768"), ("VLAN0002", "32770")])])
+        result, _, _ = self._run(self.UNDO, m1, m2)
+        self.assertTrue(result["success"], result)
+        self.assertEqual(result["mode"], "undo")
+        self.assertNotIn("undo_lines", result)
+        m1.get.assert_not_called()
+        self.assertIn(f"<config-clis>{self.UNDO}</config-clis>", self._sent_xml(m1))
+        self.assertEqual(result["checked_instances"], 2)
+        self.assertTrue(result["verified"])
+
+    def test_undo_mode_not_restored(self):
+        bad = self._stp([("VLAN0001", "28673")])
+        m1 = self._mgr()
+        m2 = self._mgr(gets=[bad, bad, bad])
+        result, _, _ = self._run(self.UNDO, m1, m2)
+        self.assertEqual(result["error_type"], "StpPriorityNotRestored")
+        self.assertTrue(result["sent"])
