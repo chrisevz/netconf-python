@@ -15,7 +15,6 @@ NETCONF over SSH (port 830).
 | `netconf-confirm-commit` | verified on a device | offline-tested only |
 | `netconf-cancel-commit` | verified on a device | verified on a device |
 | `netconf-save-config` | verified on a device | offline-tested only |
-| `netconf-send-cli-lines` | offline-tested only | not supported (refused) |
 | `netconf-existing-config-check` | verified on a device | not supported yet (returns `error_type=NotSupported`) |
 
 - **verified on a device**: run successfully on a real device or lab image.
@@ -44,30 +43,8 @@ Each service reads the device from the gateway inventory and returns JSON with `
 | `netconf-send-config-xml` | Pushes `config_xml` (lock, edit, validate, commit) | `config_xml` (or `config_xml_parts` + `config_xml_part_2..40`), `expect_running_hash`, `confirm_timeout`, `lock_timeout`, `payload_check_only` | `commit`, `confirmed_commit`, `drift_check`; with `confirm_timeout` also `persist_id`, `confirm_deadline_utc` |
 | `netconf-confirm-commit` | Makes a pending confirmed commit permanent | `persist_id` | `success` |
 | `netconf-cancel-commit` | Rolls a pending confirmed commit back now | `persist_id` | `success`, `rolled_back` |
-| `netconf-send-cli-lines` | Sends allow-listed CLI lines through the IOS XE CLI-over-NETCONF RPC (IOS XE only) | `cli_lines`, `lock_timeout` | `mode`, `sent`, `lines_sent`, `undo_lines`, `before`, `verified`, `timings` |
 | `netconf-save-config` | Copies running to startup (write memory) | - | `method` |
 | `netconf-existing-config-check` | Read-only: does the device already carry configuration? (IOS XE only) | optional `spare_ports` (comma-separated interface names) | `found`, `findings` (at most 20), `findings_total`; with `spare_ports` also `spare_in_use` |
-
-## netconf-send-cli-lines
-
-On IOS XE 17.18 the line `spanning-tree vlan <list> priority <n>` cannot be committed through
-edit-config (the device turns it into an invalid CLI line) and it has no XML form. This service
-sends the exact CLI line through the device's `config-ios-cli-rpc` instead.
-
-- **Allow-list.** Only `spanning-tree vlan <list> priority <n>` (n is 0..61440, a multiple of
-  4096) and its undo `no spanning-tree vlan <list> priority` are ever sent; at most 20 lines, all
-  apply or all undo. Anything else is refused before connecting (`LineNotAllowed`).
-- **No rollback.** The lines go straight to running, outside any confirmed commit. Run it after
-  `netconf-confirm-commit` and before `netconf-save-config`.
-- **Lock gate.** It first takes and releases the candidate lock, so it refuses while another
-  session is editing or a confirmed commit is still pending.
-- **Before-state and undo.** In apply mode the current STP priorities are read first. It refuses
-  if an instance already has a custom priority (`StpPriorityAlreadyCustom`), and does nothing
-  (`already_applied`) if everything already matches. The result returns `undo_lines`; send them
-  back through the same service to restore the exact previous state. The change runs before save,
-  so until the config is saved a reload also brings the saved config back.
-- **Verify.** In a new session it reads the STP bridge priority again and checks every active
-  instance in the sent VLANs (`StpPriorityNotApplied` / `StpPriorityNotRestored` on a mismatch).
 
 ## Typical flow
 

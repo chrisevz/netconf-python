@@ -11,7 +11,7 @@ get-config, xml-diff preview, confirmed commit and cancel from a new session).
 
 Actions: netconf-is-alive, netconf-get-config, netconf-preview-config,
 netconf-send-config-xml, netconf-save-config, netconf-confirm-commit,
-netconf-cancel-commit, netconf-send-cli-lines (IOS XE only), netconf-existing-config-check (IOS XE only; NX-OS
+netconf-cancel-commit, netconf-existing-config-check (IOS XE only; NX-OS
 returns error_type=NotSupported).
 
 netconf-preview-config is the core feature: it stages a proposed config_xml
@@ -1528,325 +1528,6 @@ def save_config(conn, args) -> dict:
 
 
 
-# --- netconf-send-cli-lines -------------------------------------------------
-# IOS XE 17.18 cannot commit `spanning-tree vlan <list> priority <n>` through a
-# normal edit-config (the device mirrors it into an invalid CLI line) and the
-# line has no XML form. This op sends the exact CLI line through the device's
-# CLI-over-NETCONF RPC (config-ios-cli-rpc), which applies straight to running:
-# NO confirmed-commit rollback. Hence the strict allow-list below, the lock
-# gate, the before-state read and the exact undo lines.
-#
-# THE ONLY LINES THIS OP WILL EVER SEND (everything else is refused before any
-# connection is opened):
-#   apply:  spanning-tree vlan <vlan-list> priority <n>
-#   undo:   no spanning-tree vlan <vlan-list> priority
-# <vlan-list> = comma-separated <id> or <lo>-<hi> (ids 1..4094, no leading
-# zeros, lo <= hi, no spaces); <n> = 0..61440, a multiple of 4096.
-_STP_ITEM = r"[1-9][0-9]{0,3}(?:-[1-9][0-9]{0,3})?"
-_STP_LINE_RE = re.compile(
-    rf"(?P<no>no )?spanning-tree vlan (?P<vlans>{_STP_ITEM}(?:,{_STP_ITEM})*) priority"
-    r"(?: (?P<prio>0|[1-9][0-9]{0,4}))?", re.ASCII)
-_CLI_MAX_LINES = 20
-_CLI_MAX_LINE_LEN = 200
-_CLI_RPC_UNSUPPORTED_TAGS = ("unknown-element", "operation-not-supported", "unknown-namespace")
-_STP_OPER_NS = "http://cisco.com/ns/yang/Cisco-IOS-XE-spanning-tree-oper"
-_STP_OPER_FILTER = (f'<stp-details xmlns="{_STP_OPER_NS}"><stp-detail><instance/><bridge-priority/>'
-                    "</stp-detail></stp-details>")
-_STP_INSTANCE_RE = re.compile(r"^VLAN([0-9]{1,4})$", re.ASCII)
-_STP_DEFAULT_PRIORITY = 32768
-_DEVICE_RESULT_MAX = 2000
-_VERIFY_ATTEMPTS = 3
-_VERIFY_RETRY_SLEEP = 2
-
-
-def _parse_vlan_list(text):
-    """Set of VLAN ids for an allow-listed vlan list, or None if any item is out of range / reversed."""
-    out = set()
-    for item in text.split(","):
-        lo, _, hi = item.partition("-")
-        lo = int(lo)
-        hi = int(hi) if hi else lo
-        if not (1 <= lo <= hi <= 4094):
-            return None
-        out.update(range(lo, hi + 1))
-    return out
-
-
-def _vlan_ranges(vlans) -> str:
-    """Sorted VLAN ids as a compact list, consecutive ids as lo-hi: {1,40,998,999} -> "1,40,998-999"."""
-    ids = sorted(vlans)
-    parts = []
-    i = 0
-    while i < len(ids):
-        j = i
-        while j + 1 < len(ids) and ids[j + 1] == ids[j] + 1:
-            j += 1
-        parts.append(str(ids[i]) if i == j else f"{ids[i]}-{ids[j]}")
-        i = j + 1
-    return ",".join(parts)
-
-
-def _validate_cli_lines(raw):
-    """Normalise and check the requested lines against the allow-list.
-    Returns (ok, lines, parsed, mode, offending): parsed is [(vlan_set, priority|None)] per line, mode is
-    "apply" or "undo". One request is all-apply or all-undo; anything else is refused as a whole."""
-    lines = []
-    for line in str(raw or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        line = " ".join(line.split())
-        if line:
-            lines.append(line)
-    if not lines:
-        return False, lines, [], None, ["(no lines given)"]
-    if len(lines) > _CLI_MAX_LINES:
-        return False, lines, [], None, [f"(more than {_CLI_MAX_LINES} lines: {len(lines)})"]
-    parsed, modes, offending = [], set(), []
-    for line in lines:
-        mt = _STP_LINE_RE.fullmatch(line) if len(line) <= _CLI_MAX_LINE_LEN else None
-        vlans = _parse_vlan_list(mt.group("vlans")) if mt else None
-        prio = None
-        ok = vlans is not None
-        if ok and mt.group("no"):
-            ok = mt.group("prio") is None
-        elif ok:
-            ok = mt.group("prio") is not None
-            if ok:
-                prio = int(mt.group("prio"))
-                ok = prio <= 61440 and prio % 4096 == 0
-        if not ok:
-            offending.append(line if len(line) <= _CLI_MAX_LINE_LEN else line[:_CLI_MAX_LINE_LEN] + "...")
-            continue
-        modes.add("undo" if mt.group("no") else "apply")
-        parsed.append((vlans, prio))
-    if offending:
-        return False, lines, [], None, offending
-    if len(modes) != 1:
-        return False, lines, [], None, ["(apply and undo lines cannot be mixed in one request)"]
-    return True, lines, parsed, modes.pop(), []
-
-
-def _stp_classify(reported, prio, vid):
-    """"wanted" (prio or prio+vid), "default" (32768 or 32768+vid) or "other". The device may or may not add
-    the extended system-id (the VLAN id) to the reported priority. A valid priority is a multiple of 4096 and
-    vid is 1..4094 (< 4096), so prio+vid can never equal another multiple of 4096 or its +vid form: the two
-    forms never collide with the default 32768 unless prio itself is 32768."""
-    try:
-        value = int(str(reported).strip())
-    except ValueError:
-        return "other"
-    if prio is not None and value in (prio, prio + vid):
-        return "wanted"
-    if value in (_STP_DEFAULT_PRIORITY, _STP_DEFAULT_PRIORITY + vid):
-        return "default"
-    return "other"
-
-
-def _read_stp_priorities(m) -> dict:
-    """{vlan id: reported bridge-priority text} from the STP oper data, for instances named VLANnnnn. Raises on
-    any read problem. Read-only."""
-    reply = m.get(filter=("subtree", _STP_OPER_FILTER))
-    tree = _etree.fromstring(reply.data_xml.encode())
-    out = {}
-    for detail in tree.iter():
-        if _ln(detail) != "stp-detail":
-            continue
-        name = _text((_kids(detail, "instance") or [None])[0])
-        found = _STP_INSTANCE_RE.match(name or "")
-        if found:
-            out[int(found.group(1))] = _text((_kids(detail, "bridge-priority") or [None])[0])
-    return out
-
-
-def _effective_sets(parsed):
-    """Per line, the VLANs for which that line is the last one naming them (CLI semantics: last line wins)."""
-    eff = []
-    for i, (vlans, _prio) in enumerate(parsed):
-        later = set().union(*[p[0] for p in parsed[i + 1:]]) if i + 1 < len(parsed) else set()
-        eff.append(vlans - later)
-    return eff
-
-
-def _undo_lines_for(parsed, wanted_before) -> list:
-    """The exact lines that restore the before-state of an apply request: per line, its effective VLANs minus
-    those that already held the wanted priority. Each one is checked against the allow-list again."""
-    out = []
-    for eff in _effective_sets(parsed):
-        todo = eff - set(wanted_before)
-        if todo:
-            line = f"no spanning-tree vlan {_vlan_ranges(todo)} priority"
-            ok, _l, _p, mode, _o = _validate_cli_lines(line)
-            if not ok or mode != "undo":
-                raise AssertionError(f"generated undo line is not allow-listed: {line}")
-            out.append(line)
-    return out
-
-
-def _cli_failure(conn, device_name, mode, error, error_type, sent, **extra) -> dict:
-    return dict({"success": False, "host": conn["host"], "device_name": device_name, "mode": mode,
-                 "error": error, "error_type": error_type, "sent": sent}, **extra)
-
-
-def _parse_cli_rpc_reply(reply) -> dict:
-    xml_str = reply.xml if hasattr(reply, "xml") else str(reply)
-    tree = _etree.fromstring(xml_str.encode() if isinstance(xml_str, str) else xml_str)
-
-    def leaf(name):
-        nodes = tree.xpath(f".//*[local-name()='{name}']")
-        return (nodes[0].text or "").strip() if nodes else None
-    return {"result": leaf("result"), "lineno": leaf("lineno"), "error_code": leaf("error-code"),
-            "error_string": leaf("error-string"), "error_tag": leaf("error-tag")}
-
-
-def _cli_reply_refused(out) -> bool:
-    code = out["error_code"]
-    try:
-        bad_code = code not in (None, "") and int(code) != 0
-    except ValueError:
-        bad_code = True
-    return bool(out["error_string"] or out["error_tag"] or bad_code
-                or any(l.strip().startswith("%") for l in (out["result"] or "").splitlines()))
-
-
-def send_cli_lines(conn, args) -> dict:
-    """Send allow-listed CLI lines (see _STP_LINE_RE) through IOS XE's config-ios-cli-rpc, straight to running.
-    No confirmed-commit rollback: call it only after the main push was confirmed and before saving. Fails
-    closed: allow-list before connecting, lock gate, before-state read (apply), fresh-session verify."""
-    device_name = conn.get("device_name") or conn["host"]
-    ok, lines, parsed, mode, offending = _validate_cli_lines(getattr(args, "cli_lines", None))
-    if not ok:
-        return _cli_failure(conn, device_name, None,
-                            "refused — only allow-listed lines are ever sent; nothing was sent",
-                            "LineNotAllowed", False, offending_lines=offending[:_CLI_MAX_LINES + 1])
-    rpc_timeout = max(10, min(1800, int(conn["timeout"])))
-    timings = {}
-    undo_lines = []
-    before = None
-    sent = False
-
-    def tail():
-        return {"lines_sent": lines, "timings": timings, **({"undo_lines": undo_lines} if mode == "apply" else {})}
-
-    try:
-        with _session(conn) as m:
-            if _detect_platform(m) == "nxos":
-                return _cli_failure(conn, device_name, mode, "CLI-over-NETCONF RPC is IOS XE only; nothing was sent",
-                                    "CliRpcUnsupported", False)
-            t0 = time.monotonic()
-            waited, lock_error = _try_candidate_lock(m, conn)
-            if lock_error is not None:
-                return dict(_candidate_locked_result(conn, device_name, lock_error, waited),
-                            error=f"could not take the candidate lock — nothing was sent: {lock_error}",
-                            mode=mode, sent=False)
-            m.unlock(target="candidate")
-            timings["lock_check_s"] = round(time.monotonic() - t0, 2)
-
-            if mode == "apply":
-                t0 = time.monotonic()
-                try:
-                    prios = _read_stp_priorities(m)
-                except Exception as e:
-                    return _cli_failure(conn, device_name, mode,
-                                        f"could not read the STP state before the change — nothing was sent: {e}",
-                                        "StpBeforeStateUnreadable", False)
-                timings["before_s"] = round(time.monotonic() - t0, 2)
-                final_prio = {}
-                for vlans, prio in parsed:
-                    for v in vlans:
-                        final_prio[v] = prio
-                classes = {v: _stp_classify(prios[v], final_prio[v], v) for v in final_prio if v in prios}
-                other = sorted(v for v, c in classes.items() if c == "other")
-                if other:
-                    return _cli_failure(
-                        conn, device_name, mode,
-                        "an instance already has a custom STP priority that could not be restored exactly — "
-                        "nothing was sent", "StpPriorityAlreadyCustom", False,
-                        instances=[{"vlan": v, "reported": prios[v]} for v in other[:20]],
-                        instances_total=len(other))
-                wanted_before = {v for v, c in classes.items() if c == "wanted"}
-                before = {"checked_instances": len(classes), "wanted": _vlan_ranges(wanted_before),
-                          "default": _vlan_ranges(v for v, c in classes.items() if c == "default")}
-                if classes and len(wanted_before) == len(classes):
-                    return {"success": True, "host": conn["host"], "device_name": device_name, "mode": mode,
-                            "sent": False, "already_applied": True, "lines_sent": [], "undo_lines": [],
-                            "before": before, "checked_instances": len(classes), "verified": True,
-                            "timings": timings}
-                undo_lines = _undo_lines_for(parsed, wanted_before)
-
-            clis = _xml_escape("\n".join(lines))
-            rpc_xml = (f'<config-ios-cli-rpc xmlns="{_CLI_RPC_NS}"><config-clis>{clis}</config-clis>'
-                       f"<timeout>{rpc_timeout}</timeout></config-ios-cli-rpc>")
-            t0 = time.monotonic()
-            try:
-                sent = True
-                reply = m.dispatch(to_ele(rpc_xml))
-            except RPCError as e:
-                if getattr(e, "tag", None) in _CLI_RPC_UNSUPPORTED_TAGS:
-                    return _cli_failure(conn, device_name, mode,
-                                        f"the device does not support config-ios-cli-rpc — nothing was sent: {e}",
-                                        "CliRpcUnsupported", False, rpc_tag=getattr(e, "tag", None))
-                return dict(_rpc_failure(conn, device_name, e), mode=mode, sent=True,
-                            may_be_partly_applied=True, **tail())
-            timings["send_s"] = round(time.monotonic() - t0, 2)
-            out = _parse_cli_rpc_reply(reply)
-            device_result = (out["result"] or "")[:_DEVICE_RESULT_MAX]
-            if _cli_reply_refused(out):
-                return _cli_failure(conn, device_name, mode, "the device refused a CLI line",
-                                    "CliLineRefused", True, may_be_partly_applied=True,
-                                    lineno=out["lineno"], error_code=out["error_code"],
-                                    error_string=out["error_string"], error_tag=out["error_tag"],
-                                    device_result=device_result, **tail())
-    except Exception as e:
-        return _cli_failure(conn, device_name, mode, str(e), type(e).__name__, sent,
-                            **({"may_be_partly_applied": True, **tail()} if sent else {}))
-
-    # Verify in a NEW session: also proves the device still answers NETCONF after the change.
-    result = {"success": True, "host": conn["host"], "device_name": device_name, "mode": mode, "sent": True,
-              "device_result": device_result, "checked_instances": 0, "verified": False, **tail()}
-    if before is not None:
-        result["before"] = before
-    expected = {}
-    for vlans, prio in parsed:
-        for v in vlans:
-            expected[v] = prio
-    t0 = time.monotonic()
-    try:
-        with _session(conn) as m2:
-            timings["fresh_session_s"] = round(time.monotonic() - t0, 2)
-            t0 = time.monotonic()
-            try:
-                for attempt in range(_VERIFY_ATTEMPTS):
-                    prios = _read_stp_priorities(m2)
-                    checked = [v for v in expected if v in prios]
-                    mismatches = []
-                    for v in sorted(checked):
-                        want = "default" if mode == "undo" else "wanted"
-                        if _stp_classify(prios[v], expected[v], v) != want:
-                            mismatches.append({"vlan": v, "reported": prios[v],
-                                               "expected": _STP_DEFAULT_PRIORITY if mode == "undo" else expected[v]})
-                    if not mismatches:
-                        break
-                    if attempt + 1 < _VERIFY_ATTEMPTS:
-                        time.sleep(_VERIFY_RETRY_SLEEP)
-                timings["verify_s"] = round(time.monotonic() - t0, 2)
-                result["checked_instances"] = len(checked)
-                if mismatches:
-                    return dict(result, success=False, may_be_partly_applied=True,
-                                error="the STP priority on the device does not match after the change",
-                                error_type="StpPriorityNotRestored" if mode == "undo" else "StpPriorityNotApplied",
-                                mismatches=mismatches[:20], mismatches_total=len(mismatches))
-                if checked:
-                    result["verified"] = True
-                else:
-                    result["verify_note"] = "no active STP instance in the sent VLAN range to check"
-            except Exception as e:
-                timings["verify_s"] = round(time.monotonic() - t0, 2)
-                result["verify_error"] = f"{type(e).__name__}: {e}"
-    except Exception as e:
-        return dict(result, success=False, may_be_partly_applied=True,
-                    error=f"the change was sent, but a new NETCONF session could not be opened to verify it: {e}",
-                    error_type="DeviceUnreachableAfterChange")
-    return result
-
-
 # Interface types checked for leftover configuration: every physical type plus
 # Port-channel. SVIs and Loopbacks are not part of the check.
 _CHECK_PHYSICAL_TYPES = ("GigabitEthernet", "TwoGigabitEthernet", "FiveGigabitEthernet",
@@ -2077,7 +1758,6 @@ _DISPATCH = {
     "netconf-existing-config-check": existing_config_check,
     "netconf-confirm-commit": confirm_commit,
     "netconf-cancel-commit": cancel_commit,
-    "netconf-send-cli-lines": send_cli_lines,
 }
 
 
@@ -2215,9 +1895,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--spare_ports", "--spare-ports", dest="spare_ports", default=None,
                         help="netconf-existing-config-check only — comma-separated interface names; adds "
                              "spare_in_use (which of them are oper-up or carry config).")
-    parser.add_argument("--cli_lines", "--cli-lines", dest="cli_lines", default=None,
-                        help="netconf-send-cli-lines only — one or more allow-listed CLI lines separated by "
-                             "newlines (spanning-tree vlan <list> priority <n>, or its 'no ... priority' undo).")
     parser.add_argument("--source", "--datastore", dest="source", default=None)
     parser.add_argument("--filter", default=None)
     return parser
@@ -2225,7 +1902,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _normalize_args(args):
     for attr in ("source", "filter", "host", "user", "password", "config_xml", "expect_running_hash",
-                 "persist_id", "config_xml_parts", "cli_lines",
+                 "persist_id", "config_xml_parts",
                  *(f"config_xml_part_{n}" for n in range(2, MAX_CONFIG_XML_PARTS + 1))):
         if getattr(args, attr, None) == "":
             setattr(args, attr, None)
