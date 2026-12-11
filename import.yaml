@@ -404,6 +404,30 @@ decorators:
       required: [persist_id]
       additionalProperties: false
 
+  - name: netconf-send-cli-lines-input
+    schema:
+      $schema: https://json-schema.org/draft/2020-12/schema
+      title: netconf-send-cli-lines inputs
+      type: object
+      properties:
+        cli_lines:
+          description: >-
+            One or more allow-listed CLI lines separated by newlines: either
+            "spanning-tree vlan <list> priority <n>" (n = 0..61440, multiple of 4096) or its undo
+            "no spanning-tree vlan <list> priority". One request is all apply lines or all undo lines.
+            Anything else is refused before connecting.
+          type: string
+        lock_timeout:
+          description: Seconds to wait for the candidate datastore lock check (0 = fail immediately)
+          type: integer
+          default: 30
+        timeout:
+          description: Seconds to wait for the NETCONF connection/RPC reply. Defaults to 120. The device-side CLI timeout is this value clamped to 10..1800.
+          type: integer
+          default: 120
+      required: [cli_lines]
+      additionalProperties: false
+
   - name: netconf-save-config-input
     schema:
       $schema: https://json-schema.org/draft/2020-12/schema
@@ -559,3 +583,20 @@ services:
       env:
         NETCONF_OP: netconf-cancel-commit
     tags: [driver, iosxe, nxos, netconf, cisco]
+
+  - name: netconf-send-cli-lines
+    type: python-script
+    description: >-
+      Send only allow-listed CLI lines (today: "spanning-tree vlan <list> priority <n>" and its
+      "no ... priority" undo) through IOS XE's CLI-over-NETCONF RPC. The lines go straight to
+      running with NO confirmed-commit rollback, so call this only after the main push is confirmed
+      and before saving. Refuses while a lock or a pending confirmed commit exists, refuses to
+      overwrite a custom STP priority, returns undo_lines, and verifies the STP bridge priority in
+      a new session afterwards. IOS XE only.
+    repository: netconf-python
+    filename: main.py
+    decorator: netconf-send-cli-lines-input
+    runtime:
+      env:
+        NETCONF_OP: netconf-send-cli-lines
+    tags: [driver, iosxe, netconf, cisco]
