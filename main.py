@@ -1640,10 +1640,9 @@ def _stp_classify(reported, prio, vid):
     return "other"
 
 
-def _read_stp_priorities(m, unrecognized=None) -> dict:
+def _read_stp_priorities(m) -> dict:
     """{vlan id: reported bridge-priority text} from the STP oper data, for instances named VLANnnnn. Raises on
-    any read problem. Read-only. Instance names that do not look like VLANnnnn are appended to `unrecognized`
-    (when given) so a result can show them instead of silently checking nothing."""
+    any read problem. Read-only."""
     reply = m.get(filter=("subtree", _STP_OPER_FILTER))
     tree = _etree.fromstring(reply.data_xml.encode())
     out = {}
@@ -1654,8 +1653,6 @@ def _read_stp_priorities(m, unrecognized=None) -> dict:
         found = _STP_INSTANCE_RE.match(name or "")
         if found:
             out[int(found.group(1))] = _text((_kids(detail, "bridge-priority") or [None])[0])
-        elif unrecognized is not None and len(unrecognized) < 10:
-            unrecognized.append(name)
     return out
 
 
@@ -1724,11 +1721,9 @@ def send_cli_lines(conn, args) -> dict:
     undo_lines = []
     before = None
     sent = False
-    unrecognized = []
 
     def tail():
-        return {"lines_sent": lines, "timings": timings, **({"undo_lines": undo_lines} if mode == "apply" else {}),
-                **({"unrecognized_instances": sorted(set(unrecognized))} if unrecognized else {})}
+        return {"lines_sent": lines, "timings": timings, **({"undo_lines": undo_lines} if mode == "apply" else {})}
 
     try:
         with _session(conn) as m:
@@ -1747,7 +1742,7 @@ def send_cli_lines(conn, args) -> dict:
             if mode == "apply":
                 t0 = time.monotonic()
                 try:
-                    prios = _read_stp_priorities(m, unrecognized)
+                    prios = _read_stp_priorities(m)
                 except Exception as e:
                     return _cli_failure(conn, device_name, mode,
                                         f"could not read the STP state before the change — nothing was sent: {e}",
@@ -1819,7 +1814,7 @@ def send_cli_lines(conn, args) -> dict:
             t0 = time.monotonic()
             try:
                 for attempt in range(_VERIFY_ATTEMPTS):
-                    prios = _read_stp_priorities(m2, unrecognized)
+                    prios = _read_stp_priorities(m2)
                     checked = [v for v in expected if v in prios]
                     mismatches = []
                     for v in sorted(checked):
@@ -1833,8 +1828,6 @@ def send_cli_lines(conn, args) -> dict:
                         time.sleep(_VERIFY_RETRY_SLEEP)
                 timings["verify_s"] = round(time.monotonic() - t0, 2)
                 result["checked_instances"] = len(checked)
-                if unrecognized:
-                    result["unrecognized_instances"] = sorted(set(unrecognized))
                 if mismatches:
                     return dict(result, success=False, may_be_partly_applied=True,
                                 error="the STP priority on the device does not match after the change",

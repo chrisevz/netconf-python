@@ -2450,22 +2450,6 @@ class SendCliLinesTests(unittest.TestCase):
                        not isinstance(after[0], MagicMock) else after)
         return m1, m2
 
-    def test_unrecognized_instance_names_are_reported_not_silently_skipped(self):
-        m1, m2 = self._apply_ok([("MST0000", "32768")], [("MST0000", "32768"), ("VLAN0001", "28673")])
-        result, _, _ = self._run(self.LINE, m1, m2)
-        self.assertTrue(result["success"], result)
-        self.assertEqual(result["unrecognized_instances"], ["MST0000"])
-        self.assertEqual(result["checked_instances"], 1)
-
-    def test_unrecognized_names_only_gives_verify_note_and_names(self):
-        m1, m2 = self._apply_ok([("vlan1", "32769")], [("vlan1", "28673")])
-        result, _, _ = self._run(self.LINE, m1, m2)
-        self.assertTrue(result["success"], result)
-        self.assertFalse(result["verified"])
-        self.assertEqual(result["checked_instances"], 0)
-        self.assertIn("verify_note", result)
-        self.assertEqual(result["unrecognized_instances"], ["vlan1"])
-
     def test_lock_released_before_rpc_and_xml_exact(self):
         m1, m2 = self._apply_ok([("VLAN0001", "32769")], [("VLAN0001", "28673")])
         result, _, _ = self._run("spanning-tree vlan 1-3 priority 28672\r\n", m1, m2)
