@@ -41,7 +41,7 @@ Each service reads the device from the gateway inventory and returns JSON with `
 | `netconf-is-alive` | Checks NETCONF reachability and returns device facts | optional `check_tacacs` (`true`/`1`/`yes`) | `alive`, `output` (software version), `platform`, `capabilities`, `persist_confirmed_commit`; with `check_tacacs` also `tacacs` |
 | `netconf-get-config` | Reads running or candidate config as XML | `source`, `filter` | `config` |
 | `netconf-preview-config` | Stages `config_xml` in the candidate, diffs it against running, then discards it. Never commits | `config_xml` (or `config_xml_parts` + `config_xml_part_2..40`), `force_discard`, `diff`, `lock_timeout`, `payload_check_only` | `diff`, `diff_rows`, `diff_stats`, `running_hash`, `preview_mode`, `timings` |
-| `netconf-send-config-xml` | Pushes `config_xml` (lock, edit, validate, commit) | `config_xml` (or `config_xml_parts` + `config_xml_part_2..40`), `expect_running_hash`, `confirm_timeout`, `lock_timeout`, `payload_check_only` | `commit`, `confirmed_commit`, `drift_check`; with `confirm_timeout` also `persist_id`, `confirm_deadline_utc` |
+| `netconf-send-config-xml` | Pushes `config_xml` (lock, edit, validate, commit) | `config_xml` (or `config_xml_parts` + `config_xml_part_2..40`), `expect_running_hash`, `confirm_timeout`, `lock_timeout`, `payload_check_only`, optional `refusal_check_seconds` (default 150, 0 = skip) | `commit`, `confirmed_commit`, `drift_check`; with `confirm_timeout` also `persist_id`, `confirm_deadline_utc`; when the device refuses the commit also `apply_refused`, `half_applied`, `changed_sections`, `refusal_check_seconds`, `rpc_*` (see Behaviour notes) |
 | `netconf-confirm-commit` | Makes a pending confirmed commit permanent | `persist_id` | `success` |
 | `netconf-cancel-commit` | Rolls a pending confirmed commit back now | `persist_id` | `success`, `rolled_back` |
 | `netconf-send-cli-lines` | Sends allow-listed CLI lines through the IOS XE CLI-over-NETCONF RPC (IOS XE only) | `cli_lines`, `lock_timeout` | `mode`, `sent`, `lines_sent`, `undo_lines`, `before`, `verified`, `timings` |
@@ -91,6 +91,30 @@ sends the exact CLI line through the device's `config-ios-cli-rpc` instead.
 - **Drift guard.** `expect_running_hash` is the `running_hash` from the preview. If the
   running config has changed since, the push is refused with `error_type=ConfigDrift`. On
   IOS XE, if the check cannot be made, the push is refused too (`DriftCheckUnavailable`).
+- **Refused commit: is running half-applied?** If the device refuses lines at apply time,
+  `commit` fails with `error_type=RPCError` and the result carries `apply_refused=true`
+  plus `rpc_tag`, `rpc_type`, `rpc_severity`, `rpc_info`, `rpc_path`, `rpc_message`. The
+  device then tries to undo the whole change, and that undo can fail too, leaving running
+  partly changed (seen on IOS XE 17.15 StackWise Virtual: `DMI-5-SYNC_NEEDED ... Failed to
+  rollback configuration`). NETCONF only shows the real running config after the device
+  resyncs (about 60 s later), so the driver reads running before the edit, then polls it
+  every 10 s for up to `refusal_check_seconds` (default 150, a margin over the resync;
+  `0` skips the check). `half_applied=true` means running differs from before the push;
+  `changed_sections` then lists the NAMES of the top-level sections that differ (for
+  example `["aaa","logging","tacacs"]`, never any value). `half_applied="unknown"` means no
+  difference was seen in the window, the pre-edit read failed, or the check was skipped.
+  It is never `false`, because the NETCONF view may still be stale. The window is only
+  waited after a refused commit; other failures (validation, lock, timeout) and successful
+  pushes are unchanged. Example:
+
+  ```json
+  {"success": false, "error_type": "RPCError", "error": "<device message>",
+   "apply_refused": true, "half_applied": true,
+   "changed_sections": ["aaa", "tacacs"], "refusal_check_seconds": 150,
+   "rpc_tag": "<tag>", "rpc_type": "<type>", "rpc_severity": "error",
+   "rpc_info": "<text>", "rpc_path": "<xpath>", "rpc_message": "<text>",
+   "drift_check": "none"}
+  ```
 - **Dirty candidate and locks.** If the candidate holds uncommitted changes from another
   session, preview returns `error_type=DirtyCandidate` with a `dirty_diff`.
   `force_discard=true` discards them and continues. If another session holds the lock

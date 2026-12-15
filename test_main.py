@@ -832,7 +832,8 @@ class PushDriftGuardTests(unittest.TestCase):
         result, order, m = self._run(main._cli_hash(self.RENDER))
         self.assertTrue(result["success"], result)
         order.render.assert_called_once_with(m, "running")
-        order.read.assert_not_called()
+        # the only XML read is the refused-commit baseline, taken after the lock (not a drift check)
+        self.assertEqual(order.read.call_count, 1)
         m.commit.assert_called_once()
 
     def test_cli_hash_check_happens_before_the_lock(self):
@@ -890,7 +891,9 @@ class PushDriftGuardTests(unittest.TestCase):
         result, order, m = self._run(None)
         self.assertTrue(result["success"], result)
         order.render.assert_not_called()
-        order.read.assert_not_called()
+        # the one running read is the refused-commit baseline: after the lock, never before it
+        names = [c[0] for c in order.mock_calls if c[0] in ("read", "lock")]
+        self.assertEqual(names, ["lock", "read"])
 
     def test_nxos_push_with_unprefixed_hash_is_unchanged(self):
         result, order, m = self._run(main._text_hash("<a>1</a>"), caps=[NXOS_CAP])
@@ -919,6 +922,8 @@ class SendConfigXmlTests(unittest.TestCase):
     CONFIRMED_1_1 = "urn:ietf:params:netconf:capability:confirmed-commit:1.1"
 
     def _run(self, capabilities, validate_error=None, confirm_timeout=None, commit_error=None):
+        # refusal_check_seconds=0: this class tests the plain push paths; the refused-commit
+        # polling has its own class (RefusedCommitCheckTests)
         m = MagicMock()
         m.server_capabilities = capabilities
         if validate_error is not None:
@@ -928,7 +933,8 @@ class SendConfigXmlTests(unittest.TestCase):
         session = MagicMock()
         session.__enter__.return_value = m
         conn = {"host": "192.0.2.1", "lock_timeout": 1, "lock_poll_interval": 0.1}
-        args = MagicMock(config_xml="<config/>", expect_running_hash=None, confirm_timeout=confirm_timeout)
+        args = MagicMock(config_xml="<config/>", expect_running_hash=None, confirm_timeout=confirm_timeout,
+                         refusal_check_seconds=0)
         with patch.object(main, "_session", return_value=session), \
              patch.object(main, "_acquire_candidate_lock", return_value=0.0):
             return main.send_config_xml(conn, args), m
@@ -1008,6 +1014,200 @@ class SendConfigXmlTests(unittest.TestCase):
         self.assertEqual(result["confirmed_commit_state"], "unknown")
         m.discard_changes.assert_called()
         m.unlock.assert_called_once_with(target="candidate")
+
+
+class RefusedCommitCheckTests(unittest.TestCase):
+    """_send_config_xml when the device refuses lines at apply time: m.commit() raises RPCError, then
+    running is polled for a half-applied change. Clock and sleep are faked so nothing waits."""
+
+    CAPS = ["urn:ietf:params:netconf:capability:candidate:1.0",
+            "urn:ietf:params:netconf:capability:validate:1.1"]
+    NATIVE_NS = "http://cisco.com/ns/yang/Cisco-IOS-XE-native"
+    SECRET = "SECRETMARKER-9f3a"
+
+    @classmethod
+    def running(cls, aaa="old", logging="on", snmp="public", extra=""):
+        return (f'<data xmlns="{_NETCONF_NS}"><native xmlns="{cls.NATIVE_NS}">'
+                f'<hostname>sw1</hostname><aaa>{aaa}</aaa><logging>{logging}</logging>'
+                f'<snmp-server>{snmp}</snmp-server></native>{extra}</data>')
+
+    def _run(self, reads, commit_error=None, validate_error=None, refusal_check_seconds=150, confirm_timeout=None,
+             expect_hash=None):
+        """reads: list of get_config texts (or Exceptions) handed out in order, last one repeated."""
+        m = MagicMock()
+        m.server_capabilities = self.CAPS + (["urn:ietf:params:netconf:capability:confirmed-commit:1.1"]
+                                             if confirm_timeout else [])
+        if commit_error is not None:
+            m.commit.side_effect = commit_error
+        if validate_error is not None:
+            m.validate.side_effect = validate_error
+        session = MagicMock()
+        session.__enter__.return_value = m
+        clock = {"t": 1000.0}
+        sleeps = []
+        queue = list(reads)
+        read_calls = []
+
+        def fake_read(mgr, source, filter_xml=None):
+            read_calls.append(clock["t"])
+            item = queue.pop(0) if len(queue) > 1 else queue[0]
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        def fake_sleep(sec):
+            sleeps.append(sec)
+            clock["t"] += sec
+
+        conn = {"host": "192.0.2.1", "lock_timeout": 1, "lock_poll_interval": 0.1}
+        args = MagicMock(config_xml="<config/>", expect_running_hash=expect_hash, confirm_timeout=confirm_timeout,
+                         refusal_check_seconds=refusal_check_seconds)
+        with patch.object(main, "_session", return_value=session), \
+             patch.object(main, "_acquire_candidate_lock", return_value=0.0), \
+             patch.object(main, "_get_config_xml", side_effect=fake_read), \
+             patch.object(main.time, "sleep", side_effect=fake_sleep), \
+             patch.object(main.time, "monotonic", side_effect=lambda: clock["t"]):
+            result = main.send_config_xml(conn, args)
+        return result, m, sleeps, read_calls
+
+    def test_running_changes_on_second_poll_reports_half_applied_with_names_only(self):
+        base = self.running(aaa=self.SECRET)
+        changed = self.running(aaa="new", logging="off", extra=f'<tacacs xmlns="urn:x">{self.SECRET}</tacacs>')
+        # baseline, poll 1 unchanged, poll 2 changed
+        result, m, sleeps, _ = self._run([base, base, changed], commit_error=_make_rpc_error("operation-failed"))
+        self.assertFalse(result["success"])
+        self.assertTrue(result["apply_refused"])
+        self.assertIs(result["half_applied"], True)
+        self.assertEqual(result["changed_sections"], ["aaa", "logging", "tacacs"])
+        self.assertEqual(result["refusal_check_seconds"], 150)
+        self.assertEqual(result["error_type"], "RPCError")
+        self.assertEqual(sleeps, [10, 10])
+        # names only: the marker present in the fake XML never reaches the result
+        self.assertNotIn(self.SECRET, json.dumps(result))
+        m.discard_changes.assert_called()
+        m.unlock.assert_called_once_with(target="candidate")
+
+    def test_section_present_on_one_side_only_counts(self):
+        base = self.running()
+        gone = base.replace("<snmp-server>public</snmp-server>", "")
+        result, *_ = self._run([base, gone], commit_error=_make_rpc_error())
+        self.assertEqual(result["changed_sections"], ["snmp-server"])
+
+    def test_running_never_changes_is_unknown_and_polling_stops_at_the_window(self):
+        base = self.running()
+        result, m, sleeps, reads = self._run([base], commit_error=_make_rpc_error(), refusal_check_seconds=35)
+        self.assertEqual(result["half_applied"], "unknown")
+        self.assertNotIn("changed_sections", result)
+        self.assertEqual(result["refusal_check_seconds"], 35)
+        self.assertTrue(result["apply_refused"])
+        self.assertEqual(sleeps, [10, 10, 10, 5])
+        self.assertEqual(len(reads), 1 + 4)
+
+    def test_read_errors_while_polling_mean_not_yet(self):
+        base = self.running()
+        changed = self.running(aaa="new")
+        result, *_ = self._run([base, RuntimeError("boom"), changed], commit_error=_make_rpc_error())
+        self.assertIs(result["half_applied"], True)
+        self.assertEqual(result["changed_sections"], ["aaa"])
+
+    def test_baseline_read_failure_still_pushes_and_is_unknown(self):
+        result, m, sleeps, _ = self._run([RuntimeError("no read")], commit_error=_make_rpc_error())
+        m.edit_config.assert_called_once()
+        m.commit.assert_called_once()
+        self.assertEqual(result["half_applied"], "unknown")
+        self.assertTrue(result["apply_refused"])
+        self.assertEqual(sleeps, [])
+
+    def test_baseline_read_failure_does_not_stop_a_good_push(self):
+        result, m, _, _ = self._run([RuntimeError("no read")])
+        self.assertTrue(result["success"], result)
+        m.commit.assert_called_once()
+
+    def test_zero_skips_polling(self):
+        result, m, sleeps, reads = self._run([self.running()], commit_error=_make_rpc_error(), refusal_check_seconds=0)
+        self.assertEqual(result["half_applied"], "unknown")
+        self.assertEqual(result["refusal_check_seconds"], 0)
+        self.assertEqual(sleeps, [])
+        self.assertEqual(len(reads), 1)
+        self.assertTrue(result["apply_refused"])
+
+    def test_xml_drift_guard_read_is_reused_as_baseline(self):
+        base = self.running()
+        result, m, sleeps, reads = self._run([base, self.running(aaa="new")], commit_error=_make_rpc_error(),
+                                             expect_hash=main._text_hash(base))
+        # one read for the drift guard (reused as baseline) + one poll
+        self.assertEqual(len(reads), 2)
+        self.assertIs(result["half_applied"], True)
+        self.assertEqual(result["drift_check"], "xml")
+
+    def test_validate_failure_has_no_polling_and_old_shape(self):
+        result, m, sleeps, reads = self._run([self.running()], validate_error=_make_rpc_error("invalid-value"))
+        self.assertEqual(result["error_type"], "ValidationFailed")
+        self.assertNotIn("apply_refused", result)
+        self.assertNotIn("half_applied", result)
+        self.assertEqual(sleeps, [])
+        m.commit.assert_not_called()
+
+    def test_edit_config_rpc_error_has_no_polling(self):
+        m = MagicMock()
+        m.server_capabilities = self.CAPS
+        m.edit_config.side_effect = _make_rpc_error("invalid-value")
+        session = MagicMock()
+        session.__enter__.return_value = m
+        args = MagicMock(config_xml="<config/>", expect_running_hash=None, confirm_timeout=None,
+                         refusal_check_seconds=150)
+        with patch.object(main, "_session", return_value=session), \
+             patch.object(main, "_acquire_candidate_lock", return_value=0.0), \
+             patch.object(main, "_get_config_xml", return_value=self.running()), \
+             patch.object(main.time, "sleep") as sleep:
+            result = main.send_config_xml({"host": "h"}, args)
+        self.assertFalse(result["success"])
+        self.assertNotIn("apply_refused", result)
+        sleep.assert_not_called()
+
+    def test_commit_timeout_has_no_polling_and_old_shape(self):
+        from ncclient.operations import TimeoutExpiredError
+        result, m, sleeps, reads = self._run([self.running()], commit_error=TimeoutExpiredError("slow"))
+        self.assertEqual(result["error_type"], "TimeoutExpiredError")
+        self.assertEqual(set(result) - {"payload"}, {"success", "host", "device_name", "error", "error_type", "drift_check"})
+        self.assertEqual(sleeps, [])
+
+    def test_success_result_is_unchanged(self):
+        result, *_ = self._run([self.running()])
+        self.assertTrue(result["success"])
+        self.assertEqual(set(result) - {"payload"}, {"success", "host", "device_name", "lock_wait_seconds", "datastore",
+                                       "validate", "commit", "confirmed_commit", "drift_check"})
+
+    def test_rpc_details_are_present_and_json_serialisable(self):
+        err = _make_rpc_error("operation-failed")
+        err._info = etree.fromstring("<bad-element>x</bad-element>")
+        err._path = "/native/aaa"
+        result, *_ = self._run([self.running()], commit_error=err, refusal_check_seconds=0)
+        for key in ("rpc_tag", "rpc_type", "rpc_severity", "rpc_info", "rpc_path", "rpc_message"):
+            self.assertIn(key, result)
+        self.assertEqual(result["rpc_tag"], "operation-failed")
+        self.assertIsInstance(result["rpc_info"], str)
+        json.dumps(result)
+
+    def test_rpc_info_element_and_odd_types_are_stringified(self):
+        self.assertIsNone(main._json_safe(None))
+        self.assertEqual(main._json_safe(5), 5)
+        self.assertIsInstance(main._json_safe({"a": 1}), str)
+        self.assertIn("<a", main._json_safe(etree.Element("a")))
+
+    def test_confirmed_commit_refusal_keeps_persist_id(self):
+        result, *_ = self._run([self.running()], commit_error=_make_rpc_error(), confirm_timeout=600,
+                               refusal_check_seconds=0)
+        self.assertTrue(result["persist_id"])
+        self.assertEqual(result["confirmed_commit_state"], "unknown")
+        self.assertTrue(result["apply_refused"])
+
+    def test_cli_option_parses_and_defaults_unset(self):
+        p = main.build_parser()
+        self.assertIsNone(p.parse_args([]).refusal_check_seconds)
+        self.assertEqual(p.parse_args(["--refusal-check-seconds", "0"]).refusal_check_seconds, 0)
+        self.assertEqual(p.parse_args(["--refusal_check_seconds", "20"]).refusal_check_seconds, 20)
+        self.assertIsNone(p.parse_args(["--refusal_check_seconds", ""]).refusal_check_seconds)
 
 
 class UnresolvedSecretPlaceholderTests(unittest.TestCase):
@@ -1950,7 +2150,8 @@ class StackwiseVirtualGuardTests(unittest.TestCase):
             r = main.send_config_xml(self.CONN, ChunkedPayloadTests._args([cfg], expect_running_hash=None, confirm_timeout=None))
         self.assertTrue(r["success"], r)
         self.assertEqual(m.edit_config.call_args.kwargs["config"], cfg)
-        m.get_config.assert_called_once()
+        # two reads: the guard's filtered one, then the unfiltered refused-commit baseline
+        self.assertEqual(m.get_config.call_count, 2)
 
     def test_mix_of_types_only_the_stackwise_one_is_named(self):
         cfg = self.cfg(("Port-channel", "5"), ("FortyGigabitEthernet", "1/0/24"), ("Vlan", "40"), ("TenGigabitEthernet", "1/0/1"))
