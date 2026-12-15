@@ -1383,8 +1383,14 @@ def _send_config_xml(conn, args, config_xml) -> dict:
                 # before the edit (reused from the XML drift guard when that ran). A
                 # failed read must never stop or change the push: no baseline only
                 # means the check later answers "unknown".
-                baseline_xml = current_running_xml
-                if baseline_xml is None:
+                # IOS XE only: the half-applied undo is the IOS XE DMI mechanism, and on
+                # NX-OS this read pulls the whole System tree on every push. Platform
+                # detection reads only the hello capabilities, no extra RPC. On NX-OS the
+                # window is reported as 0 (check not run).
+                is_nxos = _detect_platform(m) == "nxos"
+                check_window = 0 if is_nxos else refusal_check_seconds
+                baseline_xml = None if is_nxos else current_running_xml
+                if baseline_xml is None and not is_nxos:
                     try:
                         baseline_xml = _get_config_xml(m, "running")
                         _text_hash(baseline_xml)
@@ -1442,14 +1448,14 @@ def _send_config_xml(conn, args, config_xml) -> dict:
                         m.discard_changes()
                     except Exception:
                         pass
-                    if baseline_xml is not None and refusal_check_seconds > 0:
+                    if baseline_xml is not None and check_window > 0:
                         # free the candidate lock before waiting up to minutes
                         try:
                             m.unlock(target="candidate")
                         except Exception:
                             pass
                         unlocked = True
-                    check = _refusal_check(m, baseline_xml, refusal_check_seconds)
+                    check = _refusal_check(m, baseline_xml, check_window)
                     failure = {
                         "success": False,
                         "host": conn["host"],

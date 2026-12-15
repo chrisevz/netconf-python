@@ -1202,6 +1202,28 @@ class RefusedCommitCheckTests(unittest.TestCase):
         self.assertEqual(result["confirmed_commit_state"], "unknown")
         self.assertTrue(result["apply_refused"])
 
+    def test_nxos_takes_no_baseline_and_a_refusal_is_unknown_without_polling(self):
+        NX = "http://cisco.com/ns/yang/cisco-nx-os-device?module=cisco-nx-os-device"
+        m = MagicMock()
+        m.server_capabilities = self.CAPS + [NX]
+        m.commit.side_effect = _make_rpc_error("operation-failed")
+        session = MagicMock()
+        session.__enter__.return_value = m
+        args = MagicMock(config_xml="<config/>", expect_running_hash=None, confirm_timeout=None,
+                         refusal_check_seconds=150)
+        with patch.object(main, "_session", return_value=session), \
+             patch.object(main, "_acquire_candidate_lock", return_value=0.0), \
+             patch.object(main, "_get_config_xml") as read, \
+             patch.object(main.time, "sleep") as sleep:
+            result = main.send_config_xml({"host": "h", "lock_timeout": 1, "lock_poll_interval": 0.1}, args)
+        read.assert_not_called()
+        m.get_config.assert_not_called()
+        sleep.assert_not_called()
+        self.assertTrue(result["apply_refused"])
+        self.assertEqual(result["half_applied"], "unknown")
+        self.assertEqual(result["refusal_check_seconds"], 0)
+        self.assertEqual(result["rpc_tag"], "operation-failed")
+
     def test_cli_option_parses_and_defaults_unset(self):
         p = main.build_parser()
         self.assertIsNone(p.parse_args([]).refusal_check_seconds)

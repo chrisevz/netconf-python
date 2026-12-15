@@ -105,7 +105,8 @@ sends the exact CLI line through the device's `config-ios-cli-rpc` instead.
   difference was seen in the window, the pre-edit read failed, or the check was skipped.
   It is never `false`, because the NETCONF view may still be stale. The window is only
   waited after a refused commit; other failures (validation, lock, timeout) and successful
-  pushes are unchanged. Example:
+  pushes are unchanged. On NX-OS the check is not run (no extra read; `half_applied="unknown"`,
+  `refusal_check_seconds=0`). Example:
 
   ```json
   {"success": false, "error_type": "RPCError", "error": "<device message>",
