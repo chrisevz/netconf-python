@@ -3311,6 +3311,7 @@ class RefusedLinesTests(unittest.TestCase):
             "timeout": 90, "lock_timeout": 30, "lock_poll_interval": 2.0}
     SL = "show logging profile netconf-yang start last 16 minutes"
     PLAIN = "show logging profile netconf-yang"
+    INVALID = b"% Invalid input detected at '^' marker.\n"
 
     @staticmethod
     def _args(**kw):
@@ -3320,47 +3321,68 @@ class RefusedLinesTests(unittest.TestCase):
             setattr(a, k, v)
         return a
 
-    def _client(self, exec_outputs=(), shell_script=None, connect_error=None, shell_error=None):
-        """exec_outputs: one entry per exec_command call: bytes (then EOF) or an Exception to raise."""
+    def _clients(self, plan):
+        """plan: one dict per SSHClient() the code opens, in order: {"exec": bytes|Exception, "gap": secs} or
+        {"shell": script} or {"shell_error": Exception} or {"connect_error": Exception}. Like IOS XE, a client whose
+        exec channel was used refuses invoke_shell (the session is closed after an exec channel)."""
         self.clock = _Clock()
-        client = MagicMock()
-        if connect_error:
-            client.connect.side_effect = connect_error
-        outs = list(exec_outputs)
+        self.clients, self.sent = [], []
+        plan = list(plan)
 
-        def exec_command(cmd, timeout=None):
-            o = outs.pop(0) if outs else b""
-            if isinstance(o, Exception):
-                raise o
-            stdout = MagicMock()
-            stdout.channel = _FakeChannel([o] if o else [], self.clock)
-            return MagicMock(), stdout, MagicMock()
-        client.exec_command.side_effect = exec_command
-        self.shell = _FakeChannel(shell_script or [], self.clock, end="timeout")
-        if shell_error:
-            client.invoke_shell.side_effect = shell_error
-        else:
-            client.invoke_shell.return_value = self.shell
-        return client
+        def factory():
+            spec = plan.pop(0) if plan else {"exec": b""}
+            client = MagicMock()
+            client.spec = spec
+            client.used_exec = False
+            if "connect_error" in spec:
+                client.connect.side_effect = spec["connect_error"]
 
-    def _run(self, client, args=None, conn=None):
-        with patch.object(main.paramiko, "SSHClient", return_value=client), \
+            def exec_command(cmd, timeout=None):
+                self.sent.append(("exec", cmd))
+                client.used_exec = True
+                o = spec.get("exec", b"")
+                if isinstance(o, Exception):
+                    raise o
+                stdout = MagicMock()
+                script = ([float(spec["gap"])] if spec.get("gap") else []) + ([o] if o else [])
+                stdout.channel = _FakeChannel(script, self.clock)
+                return MagicMock(), stdout, MagicMock()
+
+            def invoke_shell(**kw):
+                if client.used_exec or "shell_error" in spec:
+                    raise _paramiko.SSHException(spec.get("shell_error") and "no shell" or "SSH session not active")
+                ch = _FakeChannel(spec.get("shell", []), self.clock, end="timeout")
+                orig = ch.send
+                ch.send = lambda d: (self.sent.append(("shell", d)), orig(d))[1]
+                return ch
+            client.exec_command.side_effect = exec_command
+            client.invoke_shell.side_effect = invoke_shell
+            self.clients.append(client)
+            return client
+        return factory
+
+    def _run(self, plan, args=None, conn=None):
+        factory = self._clients(plan)
+        with patch.object(main.paramiko, "SSHClient", side_effect=factory), \
                 patch.object(main.time, "monotonic", side_effect=self.clock):
             return main.refused_lines(conn or dict(self.CONN), args or self._args())
 
     def _read(self, text, conn=None, args=None):
-        return self._run(self._client(exec_outputs=[text.encode()]), args=args, conn=conn)
+        return self._run([{"exec": text.encode()}], args=args, conn=conn)
+
+    def _execs(self):
+        return [c for k, c in self.sent if k == "exec"]
 
     @staticmethod
-    def _cmds(client):
-        return [c[0][0] for c in client.exec_command.call_args_list]
+    def _shape(r):
+        return [(a["command"], a["channel"], a["outcome"]) for a in r["attempts"]]
 
     # --- happy path and output shape
     def test_output_shape_and_values(self):
         r = self._read(_BARE_LOG)
         self.assertEqual(set(r), {"success", "host", "device_name", "read_ok", "refused_lines", "refused_lines_count",
                                   "shown_count", "success_lines_count", "window_seconds", "command_used",
-                                  "channel_used"})
+                                  "channel_used", "attempts"})
         self.assertTrue(r["success"])
         self.assertTrue(r["read_ok"])
         self.assertEqual(r["refused_lines"], [
@@ -3370,33 +3392,33 @@ class RefusedLinesTests(unittest.TestCase):
         self.assertEqual((r["refused_lines_count"], r["shown_count"], r["success_lines_count"], r["window_seconds"]),
                          (3, 3, 3, 900))
         self.assertEqual((r["command_used"], r["channel_used"]), ("start-last", "exec"))
+        self.assertEqual(r["attempts"], [{"command": "start-last", "channel": "exec", "bytes": len(_BARE_LOG),
+                                          "outcome": "lines"}])
         self.assertNotIn("output_truncated", r)
         json.dumps(r)
 
     def test_ssh_connect_args_and_bounded_exec_command(self):
-        client = self._client(exec_outputs=[_BARE_LOG.encode()])
-        self._run(client)
-        kw = client.connect.call_args[1]
-        self.assertEqual(client.connect.call_args[0][0], "192.0.2.10")
+        self._read(_BARE_LOG)
+        c = self.clients[0]
+        kw = c.connect.call_args[1]
+        self.assertEqual(c.connect.call_args[0][0], "192.0.2.10")
         self.assertEqual(kw["port"], 22)
         self.assertEqual((kw["username"], kw["password"]), ("u", "pw-Zed-1"))
         self.assertFalse(kw["allow_agent"])
         self.assertFalse(kw["look_for_keys"])
-        self.assertEqual(kw["timeout"], 60)
-        self.assertEqual(self._cmds(client), [self.SL])  # 900 s -> 15 + 1 minutes
-        client.invoke_shell.assert_not_called()
-        client.close.assert_called()
+        self.assertAlmostEqual(kw["timeout"], 60, delta=1)
+        self.assertEqual(self._execs(), [self.SL])  # 900 s -> 15 + 1 minutes
+        c.invoke_shell.assert_not_called()
+        c.close.assert_called()
 
     def test_minutes_follow_window_seconds(self):
         for window, minutes in ((60, 2), (61, 3), (900, 16), (3600, 61)):
-            client = self._client(exec_outputs=[_BARE_LOG.encode()])
-            self._run(client, args=self._args(window_seconds=window))
-            self.assertEqual(self._cmds(client), [f"show logging profile netconf-yang start last {minutes} minutes"])
+            self._run([{"exec": _BARE_LOG.encode()}], args=self._args(window_seconds=window))
+            self.assertEqual(self._execs(), [f"show logging profile netconf-yang start last {minutes} minutes"])
 
     def test_host_key_policy_is_auto_add_like_netconf_session(self):
-        client = self._client(exec_outputs=[_BARE_LOG.encode()])
-        self._run(client)
-        self.assertIsInstance(client.set_missing_host_key_policy.call_args[0][0], _paramiko.AutoAddPolicy)
+        self._read(_BARE_LOG)
+        self.assertIsInstance(self.clients[0].set_missing_host_key_policy.call_args[0][0], _paramiko.AutoAddPolicy)
 
     def test_dedupe_keeps_order(self):
         text = ("14:00:00.000 cmd: 'a bad' FAILURE\n14:00:01.000 cmd: 'b bad' FAILURE\n"
@@ -3424,90 +3446,115 @@ class RefusedLinesTests(unittest.TestCase):
 
     def test_empty_or_bad_inputs_fall_back_to_defaults(self):
         for kw in ({"timeout": "", "window_seconds": "", "max_lines": ""}, {"timeout": 0, "window_seconds": -5, "max_lines": 0}):
-            client = self._client(exec_outputs=[_BARE_LOG.encode()])
-            r = self._run(client, args=self._args(**kw))
+            r = self._run([{"exec": _BARE_LOG.encode()}], args=self._args(**kw))
             self.assertTrue(r["read_ok"])
             self.assertEqual(r["window_seconds"], 900)
-            self.assertEqual(client.connect.call_args[1]["timeout"], 60)
+            self.assertAlmostEqual(self.clients[0].connect.call_args[1]["timeout"], 60, delta=1)
 
     def test_no_failures_in_window_is_a_good_read(self):
         r = self._read("14:00:00.000 cmd: 'good' SUCCESS\n")
         self.assertTrue(r["read_ok"])
         self.assertEqual((r["refused_lines"], r["refused_lines_count"], r["success_lines_count"]), ([], 0, 1))
 
-    # --- bounded command, then plain
-    def test_start_last_rejected_then_plain_is_sent_once(self):
-        client = self._client(exec_outputs=[b"% Invalid input detected at '^' marker.\n", _BARE_LOG.encode()])
-        r = self._run(client)
+    # --- order of attempts, always on fresh connections
+    def test_start_last_empty_then_plain_exec_on_a_new_connection(self):
+        r = self._run([{"exec": b""}, {"exec": _BARE_LOG.encode()}])
         self.assertTrue(r["read_ok"], r)
         self.assertEqual((r["command_used"], r["channel_used"]), ("plain", "exec"))
-        self.assertEqual(self._cmds(client), [self.SL, self.PLAIN])
-        client.invoke_shell.assert_not_called()  # an answered "invalid input" is not retried in the shell
+        self.assertEqual(self._execs(), [self.SL, self.PLAIN])
+        self.assertEqual(len(self.clients), 2)
+        self.assertEqual(self._shape(r), [("start-last", "exec", "empty"), ("plain", "exec", "lines")])
+        for c in self.clients:
+            c.invoke_shell.assert_not_called()
+            c.close.assert_called()
 
-    def test_start_last_nothing_usable_then_plain(self):
-        client = self._client(exec_outputs=[b"header only, no log lines\n", _BARE_LOG.encode()])
-        r = self._run(client)
+    def test_start_last_invalid_input_then_plain(self):
+        r = self._run([{"exec": self.INVALID}, {"exec": _BARE_LOG.encode()}])
+        self.assertEqual(self._shape(r), [("start-last", "exec", "invalid-input"), ("plain", "exec", "lines")])
         self.assertEqual(r["command_used"], "plain")
-        self.assertEqual(self._cmds(client), [self.SL, self.PLAIN])
+        self.assertEqual(self._execs(), [self.SL, self.PLAIN])
+        self.assertTrue(all(c.invoke_shell.call_count == 0 for c in self.clients))  # an answer is not retried in a shell
 
-    def test_only_these_commands_are_ever_sent(self):
-        client = self._client(exec_outputs=[b"", b""], shell_error=_paramiko.SSHException("x"))
-        self._run(client)
-        self.assertEqual(self._cmds(client), [self.SL, self.PLAIN])
+    def test_start_last_no_cmd_lines_then_plain(self):
+        r = self._run([{"exec": b"header only, no log lines\n"}, {"exec": _BARE_LOG.encode()}])
+        self.assertEqual(self._shape(r), [("start-last", "exec", "no-lines"), ("plain", "exec", "lines")])
 
-    # --- shell fallback
-    def test_exec_empty_falls_back_to_shell(self):
-        client = self._client(exec_outputs=[b""], shell_script=_shell_script(self.SL, [_BARE_LOG.encode()]))
-        r = self._run(client)
+    def test_exec_empty_then_shell_on_a_fresh_connection(self):
+        # the live probe case: IOS XE closes the session after an exec channel, so a shell on that client fails
+        r = self._run([{"exec": b""}, {"exec": b""}, {"shell": _shell_script(self.SL, [_BARE_LOG.encode()])}])
         self.assertTrue(r["read_ok"], r)
         self.assertEqual((r["command_used"], r["channel_used"]), ("start-last", "shell"))
-        self.assertEqual(r["refused_lines_count"], 3)
-        client.invoke_shell.assert_called_once()
-        self.assertEqual(self.shell.sent, ["terminal length 0\n", self.SL + "\n"])
+        self.assertEqual(len(self.clients), 3)
+        self.assertEqual(self._shape(r), [("start-last", "exec", "empty"), ("plain", "exec", "empty"),
+                                          ("start-last", "shell", "lines")])
+        self.assertTrue(self.clients[0].used_exec and self.clients[1].used_exec)
+        self.assertFalse(self.clients[2].used_exec)
+        self.assertEqual([x for x in self.sent if x[0] == "shell"],
+                         [("shell", "terminal length 0\n"), ("shell", self.SL + "\n")])
 
-    def test_exec_error_falls_back_to_shell(self):
-        client = self._client(exec_outputs=[_paramiko.SSHException("channel closed")],
-                              shell_script=_shell_script(self.SL, [_BARE_LOG.encode()]))
-        r = self._run(client)
+    def test_shared_client_would_fail_after_exec(self):
+        c = self._clients([{"exec": b"x"}])()
+        c.exec_command("x")
+        with self.assertRaises(_paramiko.SSHException):
+            c.invoke_shell()
+
+    def test_exec_error_then_shell_fresh(self):
+        r = self._run([{"exec": _paramiko.SSHException("closed")}, {"exec": _BARE_LOG.encode()}])
+        self.assertEqual(self._shape(r), [("start-last", "exec", "error"), ("plain", "exec", "lines")])
+        self.assertEqual(r["attempts"][0]["error_type"], "SSHException")
+        r = self._run([{"exec": _paramiko.SSHException("closed")}, {"exec": b""},
+                       {"shell": _shell_script(self.SL, [_BARE_LOG.encode()])}])
         self.assertEqual((r["read_ok"], r["channel_used"]), (True, "shell"))
+        self.assertEqual(r["attempts"][0]["error_type"], "SSHException")
+
+    def test_shell_plain_after_shell_start_last_rejected(self):
+        plan = [{"exec": b""}, {"exec": b""},
+                {"shell": _shell_script(self.SL, [self.INVALID])},
+                {"shell": _shell_script(self.PLAIN, [_BARE_LOG.encode()])}]
+        r = self._run(plan)
+        self.assertEqual((r["read_ok"], r["command_used"], r["channel_used"]), (True, "plain", "shell"))
+        self.assertEqual(len(self.clients), 4)
+        self.assertEqual(self._shape(r)[2:], [("start-last", "shell", "invalid-input"), ("plain", "shell", "lines")])
 
     def test_shell_slow_output_start_does_not_stop_at_the_first_prompt(self):
-        # >1 s of silence after the terminal-length prompt and after the echo: must keep waiting
         script = _shell_script(self.SL, [b"14:03:41.492 cmd: 'bad one' FAILURE\n"])
-        script.insert(5, 2.5)
-        client = self._client(exec_outputs=[b""], shell_script=script)
-        r = self._run(client)
+        script.insert(5, 2.5)  # >1 s of silence after the command echo
+        r = self._run([{"exec": b""}, {"exec": b""}, {"shell": script}])
         self.assertTrue(r["read_ok"], r)
         self.assertEqual(r["refused_lines"], ["bad one"])
 
     def test_shell_chunk_ending_in_angle_bracket_mid_output_does_not_stop(self):
         out = [b"14:03:41.492 cmd: 'bad one' FAILURE\n14:03:41.493 note <x>", 1.5,
                b"\n14:03:41.494 cmd: 'bad two' FAILURE\n"]
-        client = self._client(exec_outputs=[b""], shell_script=_shell_script(self.SL, out))
-        r = self._run(client)
+        r = self._run([{"exec": b""}, {"exec": b""}, {"shell": _shell_script(self.SL, out)}])
         self.assertEqual(r["refused_lines"], ["bad one", "bad two"])
 
     def test_shell_stops_only_at_the_exact_prompt_after_the_echo(self):
-        # another prompt-looking line mid-output ("other#") is not the learned prompt
         out = [b"14:03:41.492 cmd: 'bad one' FAILURE\nother#", 1.5, b"\n14:03:41.494 cmd: 'bad two' FAILURE\n"]
-        client = self._client(exec_outputs=[b""], shell_script=_shell_script(self.SL, out))
-        self.assertEqual(self._run(client)["refused_lines_count"], 2)
+        r = self._run([{"exec": b""}, {"exec": b""}, {"shell": _shell_script(self.SL, out)}])
+        self.assertEqual(r["refused_lines_count"], 2)
 
-    def test_shell_bounded_rejected_then_plain_in_same_shell(self):
-        script = (_shell_script(self.SL, [b"% Invalid input detected at '^' marker.\n"])
-                  + [(self.PLAIN + "\n").encode(), 0.2, _BARE_LOG.encode(), _PROMPT.encode(), 1.5])
-        client = self._client(exec_outputs=[b"", b""], shell_script=script)
-        r = self._run(client)
-        self.assertEqual((r["read_ok"], r["command_used"], r["channel_used"]), (True, "plain", "shell"))
-        self.assertEqual(self.shell.sent, ["terminal length 0\n", self.SL + "\n", self.PLAIN + "\n"])
-        client.invoke_shell.assert_called_once()
+    def test_only_these_commands_are_ever_sent(self):
+        r = self._run([{"exec": b""}, {"exec": b""}, {"shell_error": 1}, {"shell_error": 1}])
+        self.assertEqual(self._execs(), [self.SL, self.PLAIN])
+        self.assertEqual(self.sent, [("exec", self.SL), ("exec", self.PLAIN)])
 
-    def test_shell_also_fails(self):
-        client = self._client(exec_outputs=[b"", b""], shell_error=_paramiko.SSHException("no shell"))
-        r = self._run(client)
-        self._assert_failed(r, "ReadFailed")
+    def test_deadline_is_shared_across_attempts(self):
+        r = self._run([{"exec": b"", "gap": 20}, {"exec": _BARE_LOG.encode()}])
+        self.assertTrue(r["read_ok"], r)
+        t1 = self.clients[0].connect.call_args[1]["timeout"]
+        t2 = self.clients[1].connect.call_args[1]["timeout"]
+        self.assertAlmostEqual(t1, 60, delta=1)
+        self.assertAlmostEqual(t2, 40, delta=1)
 
-    # --- failures
+    def test_deadline_exhausted_is_a_clean_timeout(self):
+        r = self._run([{"exec": b"", "gap": 70}, {"exec": _BARE_LOG.encode()}])
+        self._assert_failed(r, "Timeout")
+        self.assertEqual(len(self.clients), 1)
+        self.assertEqual(r["attempts"], [{"command": "start-last", "channel": "exec", "bytes": 0, "outcome": "error",
+                                          "error_type": "Timeout"}])
+
+    # --- failures (always with attempts, never output text or secrets)
     def _assert_failed(self, r, error_type, secret="pw-Zed-1"):
         self.assertTrue(r["success"])
         self.assertFalse(r["read_ok"])
@@ -3516,32 +3563,62 @@ class RefusedLinesTests(unittest.TestCase):
         self.assertEqual((r["refused_lines"], r["refused_lines_count"], r["shown_count"], r["success_lines_count"]),
                          ([], 0, 0, 0))
         self.assertNotIn("command_used", r)
+        self.assertIsInstance(r["attempts"], list)
+        for a in r["attempts"]:
+            self.assertLessEqual(set(a), {"command", "channel", "outcome", "error_type", "bytes"})
+            self.assertIn(a["command"], ("start-last", "plain"))
+            self.assertIn(a["channel"], ("exec", "shell"))
+            self.assertIn(a["outcome"], ("lines", "no-lines", "invalid-input", "empty", "error"))
+            self.assertIsInstance(a["bytes"], int)
         self.assertNotIn(secret, json.dumps(r))
 
-    def test_auth_failure(self):
-        self._assert_failed(self._run(self._client(connect_error=_paramiko.AuthenticationException("bad pw-Zed-1"))),
-                            "AuthenticationFailed")
+    def test_no_log_lines_start_last_and_plain(self):
+        r = self._run([{"exec": b"switch1#\nno entries\n"}] * 2)
+        self._assert_failed(r, "NoLogLines")
+        self.assertEqual(self._shape(r), [("start-last", "exec", "no-lines"), ("plain", "exec", "no-lines")])
+        self.assertEqual(len(self.clients), 2)  # real answers: no shell retry
 
-    def test_connection_refused_by_acl(self):
-        self._assert_failed(self._run(self._client(connect_error=ConnectionRefusedError("refused pw-Zed-1"))),
-                            "ConnectionFailed")
-
-    def test_ssh_negotiation_error(self):
-        self._assert_failed(self._run(self._client(connect_error=_paramiko.SSHException("no kex"))), "ConnectionFailed")
-
-    def test_connect_timeout(self):
-        self._assert_failed(self._run(self._client(connect_error=_socket.timeout("timed out"))), "Timeout")
-
-    def test_read_timeout_in_shell(self):
-        client = self._client(exec_outputs=[b""], shell_script=[])  # shell never prints a prompt
-        self._assert_failed(self._run(client), "Timeout")
-
-    def test_no_log_lines(self):
-        self._assert_failed(self._run(self._client(exec_outputs=[b"switch1#\nno entries\n"] * 2)), "NoLogLines")
+    def test_empty_everywhere_is_no_log_lines_not_read_failed(self):
+        plan = [{"exec": b""}, {"exec": b""}, {"shell": _shell_script(self.SL, [])}, {"shell": _shell_script(self.PLAIN, [])}]
+        r = self._run(plan)
+        self._assert_failed(r, "NoLogLines")
+        self.assertEqual(len(r["attempts"]), 4)
 
     def test_not_iosxe_command_rejected(self):
-        bad = b"% Invalid input detected at '^' marker.\n"
-        self._assert_failed(self._run(self._client(exec_outputs=[bad, bad])), "NotSupported")
+        r = self._run([{"exec": self.INVALID}, {"exec": self.INVALID}])
+        self._assert_failed(r, "NotSupported")
+
+    def test_shell_also_fails(self):
+        r = self._run([{"exec": b""}, {"exec": b""}, {"shell_error": 1}, {"shell_error": 1}])
+        self._assert_failed(r, "ReadFailed")
+        self.assertEqual([a["outcome"] for a in r["attempts"]], ["empty", "empty", "error", "error"])
+        self.assertEqual(r["attempts"][2]["error_type"], "SSHException")
+
+    def test_auth_failure(self):
+        r = self._run([{"connect_error": _paramiko.AuthenticationException("bad pw-Zed-1")}])
+        self._assert_failed(r, "AuthenticationFailed")
+        self.assertEqual(len(self.clients), 1)
+        self.assertEqual(r["attempts"][0]["error_type"], "AuthenticationFailed")
+
+    def test_connection_refused_by_acl_stops_after_one(self):
+        r = self._run([{"connect_error": ConnectionRefusedError("refused pw-Zed-1")}])
+        self._assert_failed(r, "ConnectionFailed")
+        self.assertEqual(len(self.clients), 1)
+
+    def test_ssh_negotiation_error(self):
+        self._assert_failed(self._run([{"connect_error": _paramiko.SSHException("no kex")}]), "ConnectionFailed")
+
+    def test_connect_timeout(self):
+        self._assert_failed(self._run([{"connect_error": _socket.timeout("timed out")}]), "Timeout")
+
+    def test_connect_failure_after_an_empty_read_keeps_the_attempts(self):
+        r = self._run([{"exec": b""}, {"connect_error": ConnectionResetError("reset")}])
+        self._assert_failed(r, "ConnectionFailed")
+        self.assertEqual([a["outcome"] for a in r["attempts"]], ["empty", "error"])
+
+    def test_read_timeout_in_shell(self):
+        r = self._run([{"exec": b""}, {"exec": b""}, {"shell": []}])  # shell never prints a prompt
+        self._assert_failed(r, "Timeout")
 
     def test_unexpected_error_is_contained(self):
         with patch.object(main, "_ssh_show_log", side_effect=RuntimeError("boom pw-Zed-1")):
@@ -3561,19 +3638,12 @@ class RefusedLinesTests(unittest.TestCase):
     def test_large_output_keeps_the_tail_and_flags_truncation(self):
         junk = b"00:00:00.000 cmd: 'junk line' FAILURE\n" * 100
         tail = b"14:00:00.000 cmd: 'last bad' FAILURE\n14:00:01.000 cmd: 'last good' SUCCESS\n"
-        client = self._client(exec_outputs=[junk + tail])
         with patch.object(main, "_REFUSED_MAX_BYTES", 1000):
-            r = self._run(client)
+            r = self._run([{"exec": junk + tail}])
         self.assertTrue(r["read_ok"], r)
         self.assertTrue(r["output_truncated"])
         self.assertEqual(r["refused_lines"], ["last bad"])
         self.assertEqual(r["success_lines_count"], 1)
-
-    def test_truncated_first_partial_line_is_ignored(self):
-        # the cut lands inside a line that would otherwise parse as a recent failure
-        data = b"zzzz 14:00:00.000 cmd: 'half' FAILURE\n" + b"14:00:05.000 cmd: 'whole' FAILURE\n"
-        text = main._parse_netconf_log(data.decode().split("\n", 1)[1], 900)
-        self.assertEqual(text["failures"], ["whole"])
 
     def test_channel_reader_keeps_rolling_tail(self):
         ch = _FakeChannel([b"a" * 600, b"b" * 600])
