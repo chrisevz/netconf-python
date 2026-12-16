@@ -2522,19 +2522,24 @@ def _shell_open(client, deadline, max_bytes):
     return chan, prompt
 
 
-def _attempt_read(conn, cmd, channel, deadline, max_bytes):
-    """ONE attempt = one FRESH SSH connection, one channel, one command, then close. (IOS XE allows one channel per SSH
-    session and may close the session when an exec channel ends, so a connection is never reused.) The connect gets
-    the time left of the shared deadline. Returns (text, truncated); raises _RefusedReadError or an SSH/OS error."""
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise _RefusedReadError("Timeout", "timed out before the switch answered")
+def _ssh_show_log(conn, timeout, window_seconds=_REFUSED_WINDOW_DEFAULT, max_bytes=None):
+    """Run the show command over SSH, bounded on the switch first: `... start last <M> minutes`
+    (M = ceil(window/60) + 1); when the switch does not take that (or returns nothing usable) the plain
+    `show logging profile netconf-yang`. Each command goes on an exec channel first, then in an interactive shell
+    (after `terminal length 0`) if exec gave nothing or failed. Nothing else is ever sent.
+    Returns {"text", "truncated", "command_used", "channel_used"}. Raises _RefusedReadError."""
+    if paramiko is None:
+        raise _RefusedReadError("SshUnavailable", "the paramiko library is not installed on the gateway")
+    max_bytes = max_bytes or _REFUSED_MAX_BYTES
+    minutes = -(-int(window_seconds) // 60) + 1
+    commands = [("start-last", f"{_REFUSED_LINES_CMD} start last {minutes} minutes"), ("plain", _REFUSED_LINES_CMD)]
+    deadline = time.monotonic() + timeout
     client = paramiko.SSHClient()
     client.set_missing_host_key_policy(paramiko.AutoAddPolicy())  # same policy as the NETCONF session (hostkey_verify=False)
     try:
         try:
             client.connect(conn["host"], port=_SSH_PORT, username=conn["user"], password=conn["password"],
-                           timeout=remaining, banner_timeout=remaining, auth_timeout=remaining,
+                           timeout=timeout, banner_timeout=timeout, auth_timeout=timeout,
                            allow_agent=False, look_for_keys=False)
         except paramiko.AuthenticationException:
             raise _RefusedReadError("AuthenticationFailed", "SSH login was refused (check the user and password)")
@@ -2542,11 +2547,32 @@ def _attempt_read(conn, cmd, channel, deadline, max_bytes):
             raise _RefusedReadError("Timeout", f"SSH connection to port {_SSH_PORT} timed out")
         except (paramiko.SSHException, OSError) as e:
             raise _RefusedReadError("ConnectionFailed", f"SSH connection to port {_SSH_PORT} failed: {type(e).__name__}")
-        if channel == "exec":
-            _i, stdout, _e = client.exec_command(cmd, timeout=max(1.0, deadline - time.monotonic()))
-            return _read_ssh_channel(stdout.channel, deadline, max_bytes)
-        chan, prompt = _shell_open(client, deadline, max_bytes)
-        return _shell_run(chan, cmd, prompt, deadline, max_bytes)
+        shell = None  # (channel, prompt), opened once and only when exec gives nothing
+        last = None
+        shell_error = None
+        for name, cmd in commands:
+            text, truncated, channel = "", False, "exec"
+            try:
+                _i, stdout, _e = client.exec_command(cmd, timeout=timeout)
+                text, truncated = _read_ssh_channel(stdout.channel, deadline, max_bytes)
+            except (paramiko.SSHException, OSError, EOFError):
+                text = ""
+            if not text.strip():
+                channel = "shell"
+                try:
+                    if shell is None:
+                        shell = _shell_open(client, deadline, max_bytes)
+                    text, truncated = _shell_run(shell[0], cmd, shell[1], deadline, max_bytes)
+                except (paramiko.SSHException, OSError, EOFError) as e:
+                    shell_error = _RefusedReadError("ReadFailed",
+                                                    f"could not run the show command over SSH: {type(e).__name__}")
+                    text = ""
+            last = {"text": text, "truncated": truncated, "command_used": name, "channel_used": channel}
+            if _LOG_CMD.search(text):
+                return last
+        if not last["text"].strip() and shell_error:
+            raise shell_error
+        return last
     finally:
         try:
             client.close()
@@ -2554,82 +2580,13 @@ def _attempt_read(conn, cmd, channel, deadline, max_bytes):
             pass
 
 
-def _classify_read(text) -> str:
-    if not text.strip():
-        return "empty"
-    if _LOG_CMD.search(text):
-        return "lines"
-    if _NOT_ACCEPTED.search(text):
-        return "invalid-input"
-    return "no-lines"
-
-
-def _ssh_show_log(conn, timeout, window_seconds=_REFUSED_WINDOW_DEFAULT, max_bytes=None, attempts=None):
-    """Read the netconf-yang log over SSH. Attempts, each on its own fresh connection and all inside one shared
-    `timeout`: exec `... start last <M> minutes` (M = ceil(window/60) + 1), exec plain `show logging profile
-    netconf-yang`, then an interactive shell (after `terminal length 0`) for each command whose exec gave nothing or
-    errored. Stops at the first attempt that returns command log lines. Nothing else is ever sent. Every attempt is
-    appended to `attempts` (command, channel, outcome, bytes, error_type; never any output text).
-    Returns {"text", "truncated", "command_used", "channel_used"}. Raises _RefusedReadError."""
-    if paramiko is None:
-        raise _RefusedReadError("SshUnavailable", "the paramiko library is not installed on the gateway")
-    attempts = attempts if attempts is not None else []
-    max_bytes = max_bytes or _REFUSED_MAX_BYTES
-    minutes = -(-int(window_seconds) // 60) + 1
-    commands = [("start-last", f"{_REFUSED_LINES_CMD} start last {minutes} minutes"), ("plain", _REFUSED_LINES_CMD)]
-    deadline = time.monotonic() + timeout
-    last_error = None
-    plan = [(n, c, "exec") for n, c in commands]
-    stop = False
-    for phase in ("exec", "shell"):
-        for name, cmd, channel in plan:
-            if stop:
-                break
-            if channel != phase:
-                continue
-            rec = {"command": name, "channel": channel, "bytes": 0}
-            try:
-                text, truncated = _attempt_read(conn, cmd, channel, deadline, max_bytes)
-            except _RefusedReadError as e:
-                rec.update(outcome="error", error_type=e.error_type)
-                attempts.append(rec)
-                if e.error_type in ("AuthenticationFailed", "Timeout"):
-                    raise
-                last_error, stop = e, True  # cannot connect: more connections will not help
-                continue
-            except (paramiko.SSHException, OSError, EOFError) as e:
-                rec.update(outcome="error", error_type=type(e).__name__)
-                attempts.append(rec)
-                last_error = _RefusedReadError("ReadFailed", f"could not run the show command over SSH: {type(e).__name__}")
-                continue
-            rec["outcome"] = _classify_read(text)
-            rec["bytes"] = len(text.encode("utf-8", "replace"))
-            attempts.append(rec)
-            if rec["outcome"] == "lines":
-                return {"text": text, "truncated": truncated, "command_used": name, "channel_used": channel}
-        if phase == "exec":
-            # shell only for the commands whose exec gave nothing or errored (an answered "no lines" or
-            # "invalid input" is a real answer, not retried)
-            failed = {a["command"] for a in attempts if a["outcome"] in ("empty", "error") and a["channel"] == "exec"}
-            plan = [(n, c, "shell") for n, c in commands if n in failed]
-    outcomes = {a["outcome"] for a in attempts}
-    if "no-lines" in outcomes:
-        raise _RefusedReadError("NoLogLines", "the switch returned no netconf-yang command log lines")
-    if "invalid-input" in outcomes:
-        raise _RefusedReadError("NotSupported", "the switch did not accept the show command (not IOS XE?)")
-    if last_error:
-        raise last_error
-    raise _RefusedReadError("NoLogLines", "the switch returned no netconf-yang command log lines")
-
-
-def _refused_lines_failure(conn, device_name, window, error_type, error, attempts=None):
+def _refused_lines_failure(conn, device_name, window, error_type, error):
     error = str(error)
     if conn.get("password"):
         error = error.replace(conn["password"], "<MASKED>")
     return {"success": True, "host": conn["host"], "device_name": device_name, "read_ok": False,
             "refused_lines": [], "refused_lines_count": 0, "shown_count": 0, "success_lines_count": 0,
-            "window_seconds": window, "error": error[:300], "error_type": error_type,
-            "attempts": list(attempts or [])}
+            "window_seconds": window, "error": error[:300], "error_type": error_type}
 
 
 def _positive_or(value, default, ceiling=None):
@@ -2651,20 +2608,21 @@ def refused_lines(conn, args) -> dict:
     timeout = _positive_or(getattr(args, "timeout", None), _REFUSED_TIMEOUT_DEFAULT)
     window = _positive_or(getattr(args, "window_seconds", None), _REFUSED_WINDOW_DEFAULT)
     max_lines = _positive_or(getattr(args, "max_lines", None), _REFUSED_MAX_LINES_DEFAULT, _REFUSED_MAX_LINES_CEILING)
-    attempts = []
     try:
-        got = _ssh_show_log(conn, timeout, window, attempts=attempts)
+        got = _ssh_show_log(conn, timeout, window)
         text = got["text"]
         if got["truncated"] and "\n" in text:
             text = text.split("\n", 1)[1]  # the first line of a rolling tail may be cut in half
+        if _NOT_ACCEPTED.search(text) and not _LOG_CMD.search(text):
+            raise _RefusedReadError("NotSupported", "the switch did not accept the show command (not IOS XE?)")
         parsed = _parse_netconf_log(text, window)
         if not parsed["entries_seen"]:
             raise _RefusedReadError("NoLogLines", "the switch returned no netconf-yang command log lines")
     except _RefusedReadError as e:
-        return _refused_lines_failure(conn, device_name, window, e.error_type, e, attempts)
+        return _refused_lines_failure(conn, device_name, window, e.error_type, e)
     except Exception as e:
         return _refused_lines_failure(conn, device_name, window, type(e).__name__,
-                                      f"unexpected error while reading the log ({type(e).__name__})", attempts)
+                                      f"unexpected error while reading the log ({type(e).__name__})")
     masked, seen = [], set()
     for raw in parsed["failures"]:
         line = _mask_cli_line(raw.strip())[:_REFUSED_LINE_CHARS]
@@ -2674,8 +2632,7 @@ def refused_lines(conn, args) -> dict:
     result = {"success": True, "host": conn["host"], "device_name": device_name, "read_ok": True,
               "refused_lines": masked[:max_lines], "refused_lines_count": len(masked),
               "shown_count": min(len(masked), max_lines), "success_lines_count": parsed["success_count"],
-              "window_seconds": window, "command_used": got["command_used"], "channel_used": got["channel_used"],
-              "attempts": attempts}
+              "window_seconds": window, "command_used": got["command_used"], "channel_used": got["channel_used"]}
     if got["truncated"]:
         result["output_truncated"] = True
     return result
