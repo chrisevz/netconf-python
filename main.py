@@ -9,7 +9,7 @@ Verified: IOS XE 17.15.5 on a Catalyst 9500 stack (device-rendered preview,
 confirmed commit); NX-OS 10.5(5) on a Nexus 9000v (is-alive, candidate
 get-config, xml-diff preview, confirmed commit and cancel from a new session).
 
-Actions: netconf-is-alive, netconf-get-config, netconf-preview-config,
+Actions: netconf-refused-lines (IOS XE only; read-only, SSH), netconf-is-alive, netconf-get-config, netconf-preview-config,
 netconf-send-config-xml, netconf-save-config, netconf-confirm-commit,
 netconf-cancel-commit, netconf-send-cli-lines (IOS XE only), netconf-existing-config-check (IOS XE only; NX-OS
 returns error_type=NotSupported).
@@ -71,6 +71,7 @@ import hashlib
 import json
 import os
 import re
+import socket
 import sys
 import threading
 import time
@@ -81,6 +82,10 @@ from datetime import datetime, timedelta, timezone
 
 import lxml.etree as _etree
 
+try:
+    import paramiko  # ncclient depends on it
+except ImportError:  # pragma: no cover
+    paramiko = None
 from ncclient import manager
 from ncclient.xml_ import to_ele
 from ncclient.operations.rpc import RPCError
@@ -2225,6 +2230,232 @@ def existing_config_check(conn, args) -> dict:
     return result
 
 
+# --- netconf-refused-lines: read the switch's own log of refused CLI lines over SSH -------------------------------
+# NETCONF has no RPC that runs a show command on 17.15/17.18, so this one op opens an SSH session (port 22, same
+# login and the same no-host-key-check policy as the NETCONF session) and runs exactly one command. Read-only.
+
+_SSH_PORT = 22
+_REFUSED_LINES_CMD = "show logging profile netconf-yang"
+_REFUSED_TIMEOUT_DEFAULT = 30
+_REFUSED_WINDOW_DEFAULT = 900
+_REFUSED_MAX_LINES_DEFAULT = 30
+_REFUSED_MAX_LINES_CEILING = 500
+_REFUSED_MAX_BYTES = 5 * 1024 * 1024
+_REFUSED_LINE_CHARS = 300
+
+# Masking: every line is masked before it is returned (rules ported from the CLI mask reader used on the
+# command-template results). A word that introduces a secret masks the token after it.
+_SECRET_WORD = re.compile(
+    r"(?i)\b(key(?:-string)?|password|secret|community|md5|authentication-key|pre-shared-key|priv|auth|"
+    r"encrypted|server-key|key-chain-key|cak|ckn)\b(\s+(?:\d{1,2}\s+)?)"
+    r"(?!(?:key(?:-string)?|password|secret|md5|auth|priv|encrypted)\b)(\S+)")
+# $8$/$9$ hashes and long base64-like blobs (never names containing "/")
+_LONG_TOKEN = re.compile(r"(?<!\S)(\$\d+\$\S+|[A-Za-z0-9+=]{24,})(?!\S)")
+# `snmp-server host <ip> [informs|traps] [version 1|2c|3 <level>] [vrf <v>] <community> ...`: the community has no keyword
+_SNMP_HOST = re.compile(r"(?i)(snmp-server host \S+(?: (?:informs|traps))?(?: version (?:1|2c|3 \S+))?(?: vrf \S+)?) (\S+)")
+# `snmp-server user ... auth sha <pass> priv aes 128 <pass>`: the pass follows the algorithm word
+_SNMP_USER_PASS = re.compile(r"(?i)\b(auth|priv)(\s+(?:md5|sha\d*|sha-\d+|des|3des|aes(?:\s+\d+)?)\s+)(?:\d\s+)?(\S+)")
+# `ntp authentication-key 1 md5 <key>`: the key follows the algorithm word
+_NTP_KEY = re.compile(r"(?i)\b(authentication-key\s+\d+\s+(?:md5|sha1|sha2|hmac-sha\S*|cmac\S*))(\s+)(?:\d\s+)?(\S+)")
+# `wpa-psk ascii <pass>`, `psk <pass>`
+_PSK = re.compile(r"(?i)\b((?:wpa-)?psk)(\s+(?:(?:ascii|hex|\d)\s+)?)(\S+)")
+# IKEv2 `pre-shared-key local|remote [0|6] <key>`
+_IKE_PSK = re.compile(r"(?i)\b(pre-shared-key\s+(?:local|remote))(\s+(?:\d\s+)?)(\S+)")
+
+
+def _mask_cli_line(line: str) -> str:
+    line = _SNMP_HOST.sub(lambda m: m.group(1) + " <MASKED>", line)
+    line = _SNMP_USER_PASS.sub(lambda m: m.group(1) + m.group(2) + "<MASKED>", line)
+    line = _NTP_KEY.sub(lambda m: m.group(1) + m.group(2) + "<MASKED>", line)
+    line = _PSK.sub(lambda m: m.group(1) + m.group(2) + "<MASKED>", line)
+    line = _IKE_PSK.sub(lambda m: m.group(1) + m.group(2) + "<MASKED>", line)
+    line = _SECRET_WORD.sub(lambda m: m.group(1) + m.group(2) + "<MASKED>", line)
+    return _LONG_TOKEN.sub("<MASKED-TOKEN>", line)
+
+
+# Log lines: a time stamp at the start of the line (full `2026/12/10 15:13:29.059422358 ...` as the device prints it,
+# or bare `14:03:41.492 ...` with no date), then `cmd: '<the CLI line>' SUCCESS|FAILURE`.
+_LOG_TS_FULL = re.compile(r"^\s*(\d{4})[/-](\d{2})[/-](\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?")
+_LOG_TS_TIME = re.compile(r"^\s*(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?!\d)")
+_LOG_CMD = re.compile(r"\bcmd: '(.*)' (SUCCESS|FAILURE)\b")
+_NOT_ACCEPTED = re.compile(r"(?im)^\s*%\s*(invalid input|invalid command|unrecognized command|ambiguous command|incomplete command)")
+
+
+def _frac(digits):
+    return float("0." + digits) if digits else 0.0
+
+
+def _parse_netconf_log(text: str, window_seconds: int) -> dict:
+    """Pick the refused (FAILURE) and applied (SUCCESS) CLI lines from the log text that fall within window_seconds
+    of the NEWEST time stamp in it. A log with no date stamps its lines with a time of day only, so a step back of
+    more than 12 hours is read as midnight passing. Returns {"failures": [raw cmd, ...] in order, "success_count",
+    "entries_seen"}; a line without a time stamp is skipped."""
+    cur_date = datetime(2000, 1, 1)
+    prev_tod = None
+    entries = []  # (absolute seconds, cmd or None, status or None)
+    for line in text.splitlines():
+        m = _LOG_TS_FULL.match(line)
+        if m:
+            y, mo, d, hh, mi, ss = (int(x) for x in m.groups()[:6])
+            try:
+                cur_date = datetime(y, mo, d)
+            except ValueError:
+                continue
+            tod = hh * 3600 + mi * 60 + ss + _frac(m.group(7))
+        else:
+            m = _LOG_TS_TIME.match(line)
+            if not m:
+                continue
+            hh, mi, ss = (int(x) for x in m.groups()[:3])
+            if hh > 23 or mi > 59 or ss > 59:
+                continue
+            tod = hh * 3600 + mi * 60 + ss + _frac(m.group(4))
+            if prev_tod is not None and tod < prev_tod - 43200:
+                cur_date += timedelta(days=1)
+        prev_tod = tod
+        absolute = cur_date.replace(tzinfo=timezone.utc).timestamp() + tod
+        c = _LOG_CMD.search(line)
+        entries.append((absolute, c.group(1) if c else None, c.group(2) if c else None))
+    if not any(e[2] for e in entries):
+        return {"failures": [], "success_count": 0, "entries_seen": 0}
+    newest = max(e[0] for e in entries)
+    start = newest - window_seconds
+    failures, success = [], 0
+    for absolute, cmd, status in entries:
+        if status is None or absolute < start:
+            continue
+        if status == "FAILURE":
+            failures.append(cmd)
+        else:
+            success += 1
+    return {"failures": failures, "success_count": success, "entries_seen": sum(1 for e in entries if e[2])}
+
+
+class _RefusedReadError(Exception):
+    def __init__(self, error_type, message):
+        super().__init__(message)
+        self.error_type = error_type
+
+
+def _read_ssh_channel(chan, deadline, max_bytes, prompt_wait=None):
+    """Read a paramiko channel until EOF (exec) or, with prompt_wait, until the output ends in a prompt character and
+    stays quiet for prompt_wait seconds (shell). Bounded by the deadline and max_bytes."""
+    chunks, size, last_data = [], 0, time.monotonic()
+    chan.settimeout(0.5)
+    while True:
+        if time.monotonic() > deadline:
+            raise _RefusedReadError("Timeout", "timed out waiting for the switch output")
+        try:
+            data = chan.recv(65536)
+        except socket.timeout:
+            if prompt_wait and chunks:
+                tail = b"".join(chunks[-3:]).decode("utf-8", "replace").rstrip()
+                if tail[-1:] in "#>" and time.monotonic() - last_data >= prompt_wait:
+                    break
+            continue
+        if not data:
+            break
+        chunks.append(data)
+        size += len(data)
+        last_data = time.monotonic()
+        if size > max_bytes:
+            raise _RefusedReadError("OutputTooLarge", f"switch output is larger than {max_bytes // (1024 * 1024)} MB")
+    return b"".join(chunks).decode("utf-8", "replace")
+
+
+def _ssh_show_log(conn, timeout, max_bytes=_REFUSED_MAX_BYTES):
+    """Run the one show command over SSH: exec channel first, interactive shell (terminal length 0 first) when the
+    exec channel gives nothing or fails. Nothing else is ever sent. Raises _RefusedReadError."""
+    if paramiko is None:
+        raise _RefusedReadError("SshUnavailable", "the paramiko library is not installed on the gateway")
+    deadline = time.monotonic() + timeout
+    client = paramiko.SSHClient()
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())  # same policy as the NETCONF session (hostkey_verify=False)
+    try:
+        try:
+            client.connect(conn["host"], port=_SSH_PORT, username=conn["user"], password=conn["password"],
+                           timeout=timeout, banner_timeout=timeout, auth_timeout=timeout,
+                           allow_agent=False, look_for_keys=False)
+        except paramiko.AuthenticationException:
+            raise _RefusedReadError("AuthenticationFailed", "SSH login was refused (check the user and password)")
+        except (socket.timeout, TimeoutError):
+            raise _RefusedReadError("Timeout", f"SSH connection to port {_SSH_PORT} timed out")
+        except (paramiko.SSHException, OSError) as e:
+            raise _RefusedReadError("ConnectionFailed", f"SSH connection to port {_SSH_PORT} failed: {type(e).__name__}")
+        text = ""
+        try:
+            _stdin, stdout, _stderr = client.exec_command(_REFUSED_LINES_CMD, timeout=timeout)
+            text = _read_ssh_channel(stdout.channel, deadline, max_bytes)
+        except (paramiko.SSHException, OSError, EOFError):
+            text = ""
+        if text.strip():
+            return text
+        try:
+            chan = client.invoke_shell(width=511, height=1000)
+            chan.send("terminal length 0\n")
+            chan.send(_REFUSED_LINES_CMD + "\n")
+            return _read_ssh_channel(chan, deadline, max_bytes, prompt_wait=1.0)
+        except (paramiko.SSHException, OSError, EOFError) as e:
+            raise _RefusedReadError("ReadFailed", f"could not run the show command over SSH: {type(e).__name__}")
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
+def _refused_lines_failure(conn, device_name, window, error_type, error):
+    error = str(error)
+    if conn.get("password"):
+        error = error.replace(conn["password"], "<MASKED>")
+    return {"success": True, "host": conn["host"], "device_name": device_name, "read_ok": False,
+            "refused_lines": [], "refused_lines_count": 0, "shown_count": 0, "success_lines_count": 0,
+            "window_seconds": window, "error": error[:300], "error_type": error_type}
+
+
+def _positive_or(value, default, ceiling=None):
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return default
+    if n <= 0:
+        return default
+    return min(n, ceiling) if ceiling else n
+
+
+def refused_lines(conn, args) -> dict:
+    """Read-only. Which CLI lines did the switch refuse in its most recent NETCONF commit? Reads
+    `show logging profile netconf-yang` over SSH, keeps the FAILURE lines within `window_seconds` of the newest log
+    time stamp, masks them and returns them (at most `max_lines`). A failed read returns read_ok=false with a short
+    reason, never an exception and never a secret. IOS XE only."""
+    device_name = conn.get("device_name") or conn["host"]
+    timeout = _positive_or(getattr(args, "timeout", None), _REFUSED_TIMEOUT_DEFAULT)
+    window = _positive_or(getattr(args, "window_seconds", None), _REFUSED_WINDOW_DEFAULT)
+    max_lines = _positive_or(getattr(args, "max_lines", None), _REFUSED_MAX_LINES_DEFAULT, _REFUSED_MAX_LINES_CEILING)
+    try:
+        text = _ssh_show_log(conn, timeout)
+        if _NOT_ACCEPTED.search(text) and not _LOG_CMD.search(text):
+            raise _RefusedReadError("NotSupported", "the switch did not accept the show command (not IOS XE?)")
+        parsed = _parse_netconf_log(text, window)
+        if not parsed["entries_seen"]:
+            raise _RefusedReadError("NoLogLines", "the switch returned no netconf-yang command log lines")
+    except _RefusedReadError as e:
+        return _refused_lines_failure(conn, device_name, window, e.error_type, e)
+    except Exception as e:
+        return _refused_lines_failure(conn, device_name, window, type(e).__name__,
+                                      f"unexpected error while reading the log ({type(e).__name__})")
+    masked, seen = [], set()
+    for raw in parsed["failures"]:
+        line = _mask_cli_line(raw.strip())[:_REFUSED_LINE_CHARS]
+        if line not in seen:
+            seen.add(line)
+            masked.append(line)
+    return {"success": True, "host": conn["host"], "device_name": device_name, "read_ok": True,
+            "refused_lines": masked[:max_lines], "refused_lines_count": len(masked),
+            "shown_count": min(len(masked), max_lines), "success_lines_count": parsed["success_count"],
+            "window_seconds": window}
+
+
 _DISPATCH = {
     "netconf-is-alive": is_alive,
     "netconf-get-config": get_config,
@@ -2237,6 +2468,7 @@ _DISPATCH = {
     "netconf-confirm-commit": confirm_commit,
     "netconf-cancel-commit": cancel_commit,
     "netconf-send-cli-lines": send_cli_lines,
+    "netconf-refused-lines": refused_lines,
 }
 
 
@@ -2382,6 +2614,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cli_lines", "--cli-lines", dest="cli_lines", default=None,
                         help="netconf-send-cli-lines only — one or more allow-listed CLI lines separated by "
                              "newlines (spanning-tree vlan <list> priority <n>, or its 'no ... priority' undo).")
+    parser.add_argument("--window_seconds", "--window-seconds", dest="window_seconds", type=_optional_int,
+                        default=None, help="netconf-refused-lines only — seconds back from the newest log "
+                                           "line to look for refused lines (default 900).")
+    parser.add_argument("--max_lines", "--max-lines", dest="max_lines", type=_optional_int, default=None,
+                        help="netconf-refused-lines only — most refused lines to return (default 30).")
     parser.add_argument("--source", "--datastore", dest="source", default=None)
     parser.add_argument("--filter", default=None)
     return parser

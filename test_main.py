@@ -2908,3 +2908,407 @@ class SendCliLinesTests(unittest.TestCase):
         result, _, _ = self._run(self.UNDO, m1, m2)
         self.assertEqual(result["error_type"], "StpPriorityNotRestored")
         self.assertTrue(result["sent"])
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# netconf-refused-lines (read-only SSH read of `show logging profile netconf-yang`)
+# ---------------------------------------------------------------------------------------------------------------
+import socket as _socket
+
+import paramiko as _paramiko
+
+# Real log format of the IE3500 / 17.18 evidence (bare time of day), documentation hostnames only.
+_BARE_LOG = """\
+14:03:41.488 cmd: 'spanning-tree vlan 1 priority 28672' SUCCESS
+14:03:41.489 cmd: 'spanning-tree vlan 40 priority 28672' SUCCESS
+14:03:41.492 cmd: 'spanning-tree vlan-deprecated 1 priority 28672' FAILURE
+14:03:41.494 cmd: 'spanning-tree vlan-deprecated 40 priority 28672' FAILURE
+14:03:41.653 cmd: 'no spanning-tree vlan 1 priority 28672' SUCCESS
+14:03:41.658 cmd: 'no spanning-tree vlan-deprecated 1 priority 28672' FAILURE
+14:03:41.668 %SYS-5-CONFIG_P: Configured programmatically by process IOSP-Server VTY Process from console as admin on vty62
+"""
+
+# Full-date format as the device prints it in the raw log (C9500 / 17.15 capture).
+_FULL_LOG = (
+    "2026/12/10 15:13:29.056675638 {iosrp_R0-0}{2}: [parser_cmd] [7776]: (note): id= no ip address@vty0:user= "
+    "cmd: 'memory free low-watermark IO 6700' SUCCESS 2026/12/10 15:13:29.055 UTC\n"
+    "2026/12/10 15:13:29.059422358 {iosrp_R0-0}{1}: [parser_cmd] [7790]: (note): id= no ip address@vty63:user=admin "
+    "cmd: 'memory free low-watermark IO 6700' FAILURE 2026/12/10 15:13:29.055 UTC\n"
+    "2026/12/10 15:13:29.060532217 {iosrp_R0-0}{1}: [parser_cmd] [7790]: (note): id= no ip address@vty63:user=admin "
+    "cmd: 'ntp update-calendar' FAILURE 2026/12/10 15:13:29.059 UTC\n"
+)
+
+
+class RefusedLinesParseTests(unittest.TestCase):
+    def test_bare_time_lines(self):
+        p = main._parse_netconf_log(_BARE_LOG, 900)
+        self.assertEqual(p["failures"], [
+            "spanning-tree vlan-deprecated 1 priority 28672",
+            "spanning-tree vlan-deprecated 40 priority 28672",
+            "no spanning-tree vlan-deprecated 1 priority 28672"])
+        self.assertEqual(p["success_count"], 3)
+
+    def test_full_date_lines(self):
+        p = main._parse_netconf_log(_FULL_LOG, 900)
+        self.assertEqual(p["failures"], ["memory free low-watermark IO 6700", "ntp update-calendar"])
+        self.assertEqual(p["success_count"], 1)
+
+    def test_window_counts_back_from_newest_line_not_from_now(self):
+        text = ("10:00:00.000 cmd: 'old bad line' FAILURE\n"
+                "10:00:01.000 cmd: 'old good line' SUCCESS\n"
+                "14:00:00.000 cmd: 'recent bad line' FAILURE\n"
+                "14:05:00.000 cmd: 'recent good line' SUCCESS\n")
+        p = main._parse_netconf_log(text, 900)
+        self.assertEqual(p["failures"], ["recent bad line"])
+        self.assertEqual(p["success_count"], 1)
+        self.assertEqual(main._parse_netconf_log(text, 86400)["failures"], ["old bad line", "recent bad line"])
+
+    def test_window_edge_is_inclusive(self):
+        text = "14:00:00.000 cmd: 'a' FAILURE\n14:15:00.000 cmd: 'b' SUCCESS\n"
+        self.assertEqual(main._parse_netconf_log(text, 900)["failures"], ["a"])
+        self.assertEqual(main._parse_netconf_log(text, 899)["failures"], [])
+
+    def test_midnight_wrap_without_date(self):
+        text = ("23:50:00.000 cmd: 'before midnight' FAILURE\n"
+                "23:59:59.000 cmd: 'late good' SUCCESS\n"
+                "00:02:00.000 cmd: 'after midnight' FAILURE\n")
+        p = main._parse_netconf_log(text, 900)
+        self.assertEqual(p["failures"], ["before midnight", "after midnight"])
+        self.assertEqual(p["success_count"], 1)
+        # older than the window across midnight is dropped
+        text2 = "23:30:00.000 cmd: 'too old' FAILURE\n00:10:00.000 cmd: 'new' FAILURE\n"
+        self.assertEqual(main._parse_netconf_log(text2, 900)["failures"], ["new"])
+
+    def test_midnight_wrap_with_full_dates(self):
+        text = ("2026/12/10 23:59:00.000 cmd: 'one' FAILURE\n2026/12/11 00:01:00.000 cmd: 'two' FAILURE\n")
+        self.assertEqual(main._parse_netconf_log(text, 900)["failures"], ["one", "two"])
+
+    def test_lines_without_a_time_stamp_and_noise_are_skipped(self):
+        text = "switch1#show logging profile netconf-yang\ngarbage cmd: 'x' FAILURE\n14:00:00.000 cmd: 'y' FAILURE\n"
+        self.assertEqual(main._parse_netconf_log(text, 900)["failures"], ["y"])
+
+    def test_no_cmd_lines_means_entries_seen_zero(self):
+        p = main._parse_netconf_log("14:00:00.000 %SYS-5-CONFIG_P: something\n", 900)
+        self.assertEqual(p["entries_seen"], 0)
+
+    def test_command_containing_quotes_and_failure_word(self):
+        text = "14:00:00.000 cmd: 'banner motd ^C it's FAILURE here^C' FAILURE\n"
+        self.assertEqual(main._parse_netconf_log(text, 900)["failures"], ["banner motd ^C it's FAILURE here^C"])
+
+
+class RefusedLinesMaskTests(unittest.TestCase):
+    def _m(self, line):
+        out = main._mask_cli_line(line)
+        return out
+
+    def test_every_rule_masks_the_secret(self):
+        cases = [
+            ("username admin password 0 Sup3rSecret", "Sup3rSecret"),
+            ("username admin secret 9 $9$abcDEF1234567890abcdef", "$9$abc"),
+            ("enable secret 5 $1$abcd$efghijkl", "efghijkl"),
+            ("enable password 7 0822455D0A16", "0822455D0A16"),
+            ("snmp-server community PublicCom RO", "PublicCom"),
+            ("snmp-server community PrivCom RW 10", "PrivCom"),
+            ("snmp-server host 192.0.2.5 HostCom", "HostCom"),
+            ("snmp-server host 192.0.2.5 traps version 2c HostCom2 config", "HostCom2"),
+            ("snmp-server host 192.0.2.5 informs version 3 priv v3user", "v3user"),
+            ("snmp-server host 192.0.2.5 vrf Mgmt-vrf HostCom3", "HostCom3"),
+            ("snmp-server user u1 g1 v3 auth sha AuthPass123 priv aes 128 PrivPass456", "AuthPass123"),
+            ("snmp-server user u1 g1 v3 auth sha AuthPass123 priv aes 128 PrivPass456", "PrivPass456"),
+            ("tacacs-server host 192.0.2.7 key 7 TacKey123", "TacKey123"),
+            ("tacacs-server key TacKey456", "TacKey456"),
+            ("radius-server host 192.0.2.8 key RadKey789", "RadKey789"),
+            ("key chain k1 key 1 key-string KeyStr001", "KeyStr001"),
+            ("ntp authentication-key 1 md5 NtpKey42", "NtpKey42"),
+            ("ip ospf message-digest-key 1 md5 7 OspfKey9", "OspfKey9"),
+            ("ip ospf authentication-key OspfAuth1", "OspfAuth1"),
+            ("crypto isakmp key IsaKey11 address 192.0.2.9", "IsaKey11"),
+            ("pre-shared-key local 0 PskLocal", "PskLocal"),
+            ("wpa-psk ascii WifiPass99", "WifiPass99"),
+            ("something unknown AAAAAAAAAAAAAAAAAAAAAAAAAAAA", "AAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            ("username x secret 8 $8$abc$defghijklmnop", "$8$abc"),
+        ]
+        for line, secret in cases:
+            out = self._m(line)
+            self.assertNotIn(secret, out, line)
+            self.assertIn("MASKED", out, line)
+
+    def test_plain_lines_pass_through(self):
+        for line in ("spanning-tree vlan-deprecated 1 priority 28672", "no ntp update-calendar",
+                     "interface GigabitEthernet1/0/1", "switchport access vlan 999",
+                     "snmp-server enable traps license"):
+            self.assertEqual(self._m(line), line)
+
+    def test_masking_is_applied_to_returned_lines(self):
+        conn = dict(RefusedLinesTests.CONN)
+        text = "14:00:00.000 cmd: 'snmp-server community Topsecret RO' FAILURE\n"
+        r = RefusedLinesTests()._read(text, conn)
+        self.assertEqual(r["refused_lines"], ["snmp-server community <MASKED> RO"])
+        self.assertNotIn("Topsecret", json.dumps(r))
+
+
+class _FakeChannel:
+    """paramiko channel stand-in: recv() returns the queued chunks, then b'' (EOF) or raises socket.timeout."""
+    def __init__(self, chunks=(), then=b"", raise_timeout=False):
+        self.chunks, self.then, self.raise_timeout = list(chunks), then, raise_timeout
+        self.sent = []
+
+    def settimeout(self, t):
+        pass
+
+    def recv(self, n):
+        if self.chunks:
+            return self.chunks.pop(0)
+        if self.raise_timeout:
+            raise _socket.timeout()
+        return self.then
+
+    def send(self, data):
+        self.sent.append(data)
+
+
+class RefusedLinesTests(unittest.TestCase):
+    CONN = {"host": "192.0.2.10", "device_name": "switch1", "port": 830, "user": "u", "password": "pw-Zed-1",
+            "timeout": 90, "lock_timeout": 30, "lock_poll_interval": 2.0}
+
+    @staticmethod
+    def _args(**kw):
+        a = MagicMock()
+        a.timeout, a.window_seconds, a.max_lines = None, None, None
+        for k, v in kw.items():
+            setattr(a, k, v)
+        return a
+
+    def _client(self, exec_chunks=None, shell_chunks=None, connect_error=None, exec_error=None, shell_error=None,
+                exec_timeout=False):
+        client = MagicMock()
+        if connect_error:
+            client.connect.side_effect = connect_error
+        stdout = MagicMock()
+        stdout.channel = _FakeChannel(exec_chunks or [], raise_timeout=exec_timeout)
+        if exec_error:
+            client.exec_command.side_effect = exec_error
+        else:
+            client.exec_command.return_value = (MagicMock(), stdout, MagicMock())
+        self.shell = _FakeChannel(shell_chunks or [b"x" * 0], then=b"")
+        if shell_error:
+            client.invoke_shell.side_effect = shell_error
+        else:
+            client.invoke_shell.return_value = self.shell
+        return client
+
+    def _run(self, client, args=None, conn=None):
+        with patch.object(main.paramiko, "SSHClient", return_value=client):
+            return main.refused_lines(conn or dict(self.CONN), args or self._args())
+
+    def _read(self, text, conn=None, args=None):
+        return self._run(self._client(exec_chunks=[text.encode()]), args=args, conn=conn)
+
+    # --- happy path and output shape
+    def test_output_shape_and_values(self):
+        r = self._read(_BARE_LOG)
+        self.assertEqual(set(r), {"success", "host", "device_name", "read_ok", "refused_lines", "refused_lines_count",
+                                  "shown_count", "success_lines_count", "window_seconds"})
+        self.assertTrue(r["success"])
+        self.assertTrue(r["read_ok"])
+        self.assertEqual(r["refused_lines"], [
+            "spanning-tree vlan-deprecated 1 priority 28672",
+            "spanning-tree vlan-deprecated 40 priority 28672",
+            "no spanning-tree vlan-deprecated 1 priority 28672"])
+        self.assertEqual((r["refused_lines_count"], r["shown_count"], r["success_lines_count"], r["window_seconds"]),
+                         (3, 3, 3, 900))
+        json.dumps(r)
+
+    def test_ssh_connect_args_and_exec_command(self):
+        client = self._client(exec_chunks=[_BARE_LOG.encode()])
+        self._run(client)
+        _a, kw = client.connect.call_args
+        self.assertEqual(client.connect.call_args[0][0], "192.0.2.10")
+        self.assertEqual(kw["port"], 22)
+        self.assertEqual((kw["username"], kw["password"]), ("u", "pw-Zed-1"))
+        self.assertFalse(kw["allow_agent"])
+        self.assertFalse(kw["look_for_keys"])
+        self.assertEqual(kw["timeout"], 30)
+        self.assertEqual(client.exec_command.call_args[0][0], "show logging profile netconf-yang")
+        client.invoke_shell.assert_not_called()
+        client.close.assert_called()
+
+    def test_host_key_policy_is_auto_add_like_netconf_session(self):
+        client = self._client(exec_chunks=[_BARE_LOG.encode()])
+        self._run(client)
+        self.assertIsInstance(client.set_missing_host_key_policy.call_args[0][0], _paramiko.AutoAddPolicy)
+
+    def test_dedupe_keeps_order(self):
+        text = ("14:00:00.000 cmd: 'a bad' FAILURE\n14:00:01.000 cmd: 'b bad' FAILURE\n"
+                "14:00:02.000 cmd: 'a bad' FAILURE\n14:00:03.000 cmd: 'a bad' SUCCESS\n")
+        r = self._read(text)
+        self.assertEqual(r["refused_lines"], ["a bad", "b bad"])
+        self.assertEqual(r["refused_lines_count"], 2)
+        self.assertEqual(r["success_lines_count"], 1)
+
+    def test_max_lines_caps_list_but_not_count(self):
+        text = "".join(f"14:00:{i:02d}.000 cmd: 'bad {i}' FAILURE\n" for i in range(40))
+        r = self._read(text)
+        self.assertEqual(len(r["refused_lines"]), 30)
+        self.assertEqual((r["refused_lines_count"], r["shown_count"]), (40, 30))
+        self.assertEqual(r["refused_lines"][0], "bad 0")
+        r = self._read(text, args=self._args(max_lines=5))
+        self.assertEqual((len(r["refused_lines"]), r["refused_lines_count"], r["shown_count"]), (5, 40, 5))
+
+    def test_window_seconds_input(self):
+        text = "13:00:00.000 cmd: 'old' FAILURE\n14:00:00.000 cmd: 'new' FAILURE\n"
+        self.assertEqual(self._read(text)["refused_lines"], ["new"])
+        r = self._read(text, args=self._args(window_seconds=7200))
+        self.assertEqual(r["refused_lines"], ["old", "new"])
+        self.assertEqual(r["window_seconds"], 7200)
+
+    def test_empty_or_bad_inputs_fall_back_to_defaults(self):
+        for kw in ({"timeout": "", "window_seconds": "", "max_lines": ""}, {"timeout": 0, "window_seconds": -5, "max_lines": 0}):
+            client = self._client(exec_chunks=[_BARE_LOG.encode()])
+            r = self._run(client, args=self._args(**kw))
+            self.assertTrue(r["read_ok"])
+            self.assertEqual(r["window_seconds"], 900)
+            self.assertEqual(client.connect.call_args[1]["timeout"], 30)
+
+    def test_no_failures_in_window_is_a_good_read(self):
+        r = self._read("14:00:00.000 cmd: 'good' SUCCESS\n")
+        self.assertTrue(r["read_ok"])
+        self.assertEqual((r["refused_lines"], r["refused_lines_count"], r["success_lines_count"]), ([], 0, 1))
+
+    # --- exec empty -> shell
+    def test_exec_empty_falls_back_to_shell(self):
+        shell_out = ("terminal length 0\nswitch1#show logging profile netconf-yang\n" + _BARE_LOG + "switch1#").encode()
+        client = self._client(exec_chunks=[], shell_chunks=[shell_out])
+        with patch.object(main.time, "sleep"):
+            r = self._run(client)
+        self.assertTrue(r["read_ok"], r)
+        self.assertEqual(r["refused_lines_count"], 3)
+        client.invoke_shell.assert_called_once()
+        self.assertEqual(self.shell.sent, ["terminal length 0\n", "show logging profile netconf-yang\n"])
+
+    def test_exec_error_falls_back_to_shell(self):
+        shell_out = (_BARE_LOG + "switch1#").encode()
+        client = self._client(exec_error=_paramiko.SSHException("channel closed"), shell_chunks=[shell_out])
+        r = self._run(client)
+        self.assertTrue(r["read_ok"], r)
+        self.assertEqual(r["refused_lines_count"], 3)
+
+    def test_shell_read_stops_at_prompt_when_the_session_stays_open(self):
+        shell_out = (_BARE_LOG + "switch1#").encode()
+        client = self._client(exec_chunks=[])
+        self.shell = _FakeChannel([shell_out], raise_timeout=True)
+        client.invoke_shell.return_value = self.shell
+        n = [0.0]
+
+        def tick():
+            n[0] += 0.4
+            return n[0]
+        with patch.object(main.time, "monotonic", side_effect=tick):
+            r = self._run(client)
+        self.assertTrue(r["read_ok"], r)
+        self.assertEqual(r["refused_lines_count"], 3)
+
+    def test_shell_also_fails(self):
+        client = self._client(exec_chunks=[], shell_error=_paramiko.SSHException("no shell"))
+        r = self._run(client)
+        self.assertFalse(r["read_ok"])
+        self.assertEqual(r["error_type"], "ReadFailed")
+
+    def test_nothing_but_the_one_command_is_sent_on_exec(self):
+        client = self._client(exec_chunks=[_BARE_LOG.encode()])
+        self._run(client)
+        self.assertEqual(client.exec_command.call_count, 1)
+        client.invoke_shell.assert_not_called()
+
+    # --- failures
+    def _assert_failed(self, r, error_type, secret="pw-Zed-1"):
+        self.assertTrue(r["success"])
+        self.assertFalse(r["read_ok"])
+        self.assertEqual(r["error_type"], error_type)
+        self.assertTrue(r["error"])
+        self.assertEqual((r["refused_lines"], r["refused_lines_count"], r["shown_count"], r["success_lines_count"]),
+                         ([], 0, 0, 0))
+        self.assertNotIn(secret, json.dumps(r))
+
+    def test_auth_failure(self):
+        self._assert_failed(self._run(self._client(connect_error=_paramiko.AuthenticationException("bad pw-Zed-1"))),
+                            "AuthenticationFailed")
+
+    def test_connection_refused_by_acl(self):
+        self._assert_failed(self._run(self._client(connect_error=ConnectionRefusedError("refused pw-Zed-1"))),
+                            "ConnectionFailed")
+
+    def test_ssh_negotiation_error(self):
+        self._assert_failed(self._run(self._client(connect_error=_paramiko.SSHException("no kex"))), "ConnectionFailed")
+
+    def test_connect_timeout(self):
+        self._assert_failed(self._run(self._client(connect_error=_socket.timeout("timed out"))), "Timeout")
+
+    def test_read_timeout(self):
+        client = self._client(exec_timeout=True)
+        ticks = iter(range(0, 1000, 20))
+        with patch.object(main.time, "monotonic", side_effect=lambda: next(ticks)):
+            r = self._run(client)
+        self._assert_failed(r, "Timeout")
+
+    def test_no_log_lines(self):
+        self._assert_failed(self._read("switch1#\nno entries\n"), "NoLogLines")
+
+    def test_not_iosxe_command_rejected(self):
+        self._assert_failed(self._read("% Invalid input detected at '^' marker.\n"), "NotSupported")
+
+    def test_unexpected_error_is_contained(self):
+        with patch.object(main, "_ssh_show_log", side_effect=RuntimeError("boom pw-Zed-1")):
+            r = main.refused_lines(dict(self.CONN), self._args())
+        self._assert_failed(r, "RuntimeError")
+
+    def test_paramiko_missing(self):
+        with patch.object(main, "paramiko", None):
+            r = main.refused_lines(dict(self.CONN), self._args())
+        self._assert_failed(r, "SshUnavailable")
+
+    def test_error_text_never_contains_the_password(self):
+        r = main._refused_lines_failure(self.CONN, "switch1", 900, "X", "login failed for pw-Zed-1")
+        self.assertNotIn("pw-Zed-1", json.dumps(r))
+
+    # --- size cap
+    def test_output_size_cap(self):
+        chunk = (b"14:00:00.000 cmd: 'x' SUCCESS\n" * 1000)
+        client = self._client(exec_chunks=[chunk] * 200)
+        with patch.object(main, "_REFUSED_MAX_BYTES", 1024 * 1024):
+            r = self._run(client)
+        self._assert_failed(r, "OutputTooLarge")
+
+    def test_channel_reader_cap_direct(self):
+        ch = _FakeChannel([b"a" * 600, b"b" * 600])
+        with self.assertRaises(main._RefusedReadError) as cm:
+            main._read_ssh_channel(ch, main.time.monotonic() + 60, 1000)
+        self.assertEqual(cm.exception.error_type, "OutputTooLarge")
+
+
+class RefusedLinesArgsTests(unittest.TestCase):
+    def _parse(self, *argv):
+        args = main.build_parser().parse_args(["--op", "netconf-refused-lines", *argv])
+        main._normalize_args(args)
+        return args
+
+    def test_op_registered(self):
+        self.assertIs(main._DISPATCH["netconf-refused-lines"], main.refused_lines)
+
+    def test_empty_values_accepted(self):
+        a = self._parse("--timeout=", "--window_seconds=", "--max_lines=")
+        self.assertEqual((a.timeout, a.window_seconds, a.max_lines), (None, None, None))
+
+    def test_values_parse_both_spellings(self):
+        a = self._parse("--timeout=40", "--window-seconds=60", "--max-lines=5")
+        self.assertEqual((a.timeout, a.window_seconds, a.max_lines), (40, 60, 5))
+        a = self._parse("--window_seconds", "120", "--max_lines", "7")
+        self.assertEqual((a.window_seconds, a.max_lines), (120, 7))
+
+    def test_gateway_passes_every_decorator_field_empty(self):
+        a = self._parse("--timeout=", "--window_seconds=", "--max_lines=", "--host=192.0.2.1")
+        self.assertEqual(a.host, "192.0.2.1")
+
+    def test_other_ops_accept_the_new_flags_empty(self):
+        args = main.build_parser().parse_args(["--op", "netconf-is-alive", "--window_seconds=", "--max_lines="])
+        self.assertIsNone(args.window_seconds)

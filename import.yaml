@@ -456,6 +456,25 @@ decorators:
           type: integer
           default: 90
       additionalProperties: false
+  - name: netconf-refused-lines-input
+    schema:
+      $schema: https://json-schema.org/draft/2020-12/schema
+      title: netconf-refused-lines inputs
+      type: object
+      properties:
+        timeout:
+          description: Seconds for the whole SSH read (connect, command, output). Defaults to 30.
+          type: integer
+          default: 30
+        window_seconds:
+          description: Look back this many seconds from the newest line in the switch log. Defaults to 900. Empty = default.
+          type: integer
+          default: 900
+        max_lines:
+          description: Most refused lines to return (the full count is always reported). Defaults to 30. Empty = default.
+          type: integer
+          default: 30
+      additionalProperties: false
 
 services:
   - name: netconf-is-alive
@@ -601,4 +620,21 @@ services:
     runtime:
       env:
         NETCONF_OP: netconf-send-cli-lines
+    tags: [driver, iosxe, netconf, cisco]
+
+  - name: netconf-refused-lines
+    type: python-script
+    description: >-
+      Read-only. Names the CLI lines an IOS XE switch refused in its latest NETCONF commit (and in the
+      failed undo that follows), by reading the switch's own log, "show logging profile netconf-yang",
+      over SSH (port 22, same login as NETCONF; the gateway must be allowed on the vty ACL). Keeps the
+      FAILURE lines within window_seconds of the newest log line, masks keys, passwords and SNMP
+      communities, and returns refused_lines (at most max_lines), refused_lines_count and
+      success_lines_count. A failed read returns read_ok=false with a short reason. IOS XE only.
+    repository: netconf-python
+    filename: main.py
+    decorator: netconf-refused-lines-input
+    runtime:
+      env:
+        NETCONF_OP: netconf-refused-lines
     tags: [driver, iosxe, netconf, cisco]
