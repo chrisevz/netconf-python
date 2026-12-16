@@ -42,7 +42,7 @@ Each service reads the device from the gateway inventory and returns JSON with `
 | `netconf-is-alive` | Checks NETCONF reachability and returns device facts | optional `check_tacacs` (`true`/`1`/`yes`) | `alive`, `output` (software version), `platform`, `capabilities`, `persist_confirmed_commit`; with `check_tacacs` also `tacacs` |
 | `netconf-get-config` | Reads running or candidate config as XML | `source`, `filter` | `config` |
 | `netconf-preview-config` | Stages `config_xml` in the candidate, diffs it against running, then discards it. Never commits | `config_xml` (or `config_xml_parts` + `config_xml_part_2..40`), `force_discard`, `diff`, `lock_timeout`, `payload_check_only` | `diff`, `diff_rows`, `diff_stats`, `running_hash`, `preview_mode`, `timings` |
-| `netconf-send-config-xml` | Pushes `config_xml` (lock, edit, validate, commit) | `config_xml` (or `config_xml_parts` + `config_xml_part_2..40`), `expect_running_hash`, `confirm_timeout`, `lock_timeout`, `payload_check_only`, optional `refusal_check_seconds` (default 150, 0 = skip) | `commit`, `confirmed_commit`, `drift_check`; with `confirm_timeout` also `persist_id`, `confirm_deadline_utc`; when the commit or another RPC times out also `commit_timed_out`, `session_freed`, `netconf_restart_needed`, `candidate_lock_holder_session`; when the device refuses the commit also `apply_refused`, `half_applied`, `changed_sections`, `refusal_check_seconds`, `rpc_*` (see Behaviour notes) |
+| `netconf-send-config-xml` | Pushes `config_xml` (lock, edit, validate, commit) | `config_xml` (or `config_xml_parts` + `config_xml_part_2..40`), `expect_running_hash`, `confirm_timeout`, `lock_timeout`, `payload_check_only`, optional `refusal_check_seconds` (default 150, 0 = skip) | `commit`, `confirmed_commit`, `drift_check`; with `confirm_timeout` also `persist_id`, `confirm_deadline_utc`; when the device refuses the commit also `apply_refused`, `half_applied`, `changed_sections`, `refusal_check_seconds`, `rpc_*` (see Behaviour notes) |
 | `netconf-confirm-commit` | Makes a pending confirmed commit permanent | `persist_id` | `success` |
 | `netconf-cancel-commit` | Rolls a pending confirmed commit back now | `persist_id` | `success`, `rolled_back` |
 | `netconf-send-cli-lines` | Sends allow-listed CLI lines through the IOS XE CLI-over-NETCONF RPC (IOS XE only) | `cli_lines`, `lock_timeout` | `mode`, `sent`, `lines_sent`, `undo_lines`, `before`, `verified`, `timings` |
@@ -157,20 +157,6 @@ sends the exact CLI line through the device's `config-ios-cli-rpc` instead.
    "rpc_info": "<text>", "rpc_path": "<xpath>", "rpc_message": "<text>",
    "drift_check": "none"}
   ```
-- **Commit timeout (fast return).** If the commit (or an earlier RPC of the push) times out,
-  nothing more is sent on that stuck session (no discard, no unlock; each used to wait the
-  full timeout again, 931 s instead of ~300 s on an IE3500 17.18). The driver drops its
-  connection, sends one `kill-session` from a fresh session (30 s cap) and proves the result
-  by taking and releasing the candidate lock there (5 s close). Extra result fields:
-  `commit_timed_out`, `session_freed` (true/false) and, when not freed,
-  `netconf_restart_needed=true` with a plain `error` ("The switch did not finish the commit in
-  time and its NETCONF session is stuck; NETCONF must be restarted on the switch (netconf-yang
-  off, wait a few minutes, on) before the next run."). If the lock is still held,
-  `candidate_lock_holder_session` names the session when the device reports it. A confirmed
-  commit keeps `persist_id` and `confirmed_commit_state="unknown"`, and its error text adds that the switch removes the change by itself at the confirm deadline. If the lock is held by a different session than the stuck one, `session_freed=true`, `candidate_locked_by_other=true` and the error says to wait for that session (no restart is requested). Other failures (refused
-  commit, validation) still discard and unlock as before.
-- **RPC error details.** Validation and commit errors carry the device's `rpc_tag`, `rpc_type`,
-  `rpc_severity`, `rpc_info`, `rpc_path`, `rpc_message` (device text only, never the config).
 - **Dirty candidate and locks.** If the candidate holds uncommitted changes from another
   session, preview returns `error_type=DirtyCandidate` with a `dirty_diff`.
   `force_discard=true` discards them and continues. If another session holds the lock

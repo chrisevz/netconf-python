@@ -89,7 +89,6 @@ except ImportError:  # pragma: no cover
 from ncclient import manager
 from ncclient.xml_ import to_ele
 from ncclient.operations.rpc import RPCError
-from ncclient.operations.errors import TimeoutExpiredError
 from ncclient.transport.errors import AuthenticationError, SSHError
 
 # Cisco IOS XE get-modelled-config-clis RPC namespace (Cisco-IOS-XE-cli-rpc
@@ -135,10 +134,6 @@ def _session(conn):
     try:
         yield m
     finally:
-        if getattr(m, "_stuck_handled", False) is True:
-            # A timed-out RPC was already cleaned up (transport dropped, kill sent
-            # from a fresh session): nothing left to close or kill.
-            return
         closed = False
         try:
             # Bound the close-session wait so an unresponsive device doesn't
@@ -162,7 +157,7 @@ def _session(conn):
             _kill_stuck_session(conn, session_id)
 
 
-def _kill_stuck_session(conn, session_id, verify_lock=False):
+def _kill_stuck_session(conn, session_id):
     """Kill a NETCONF session whose graceful close failed, from a fresh session
     (what `clear netconf-yang session <id>` does on IOS XE). Seen live: a
     timed-out push left its session open on the device holding the candidate
@@ -170,42 +165,19 @@ def _kill_stuck_session(conn, session_id, verify_lock=False):
     the device release its locks and discard its uncommitted candidate changes
     (RFC 6241 8.3.5.2); a persistent confirmed commit survives the kill
     (RFC 6241 8.4), so the device still rolls it back at its own timer.
-    Best effort: a note on stderr, never raises, never changes the result.
-
-    Returns (freed, lock_holder). freed is True when the kill was accepted and,
-    with verify_lock, the candidate lock could then really be taken (and is
-    released again) from the fresh session: the device can accept a kill and
-    still keep a session stuck in a commit, and a taken lock is the proof it
-    did not. lock_holder is the session id the device names in a lock-denied
-    reply, else None."""
+    Best effort: a note on stderr, never raises, never changes the result."""
     if not session_id:
-        return False, None
+        return
     try:
         k = _connect(dict(conn, timeout=min(int(conn.get("timeout") or 30), 30)))
     except Exception as e:
         print(f"stuck NETCONF session {session_id}: could not open a session to kill it "
               f"({type(e).__name__})", file=sys.stderr)
-        return False, None
-    freed, holder = False, None
+        return
     try:
         if str(getattr(k, "session_id", "")) != str(session_id):
             k.kill_session(str(session_id))
             print(f"stuck NETCONF session {session_id}: killed", file=sys.stderr)
-            freed = True
-        if freed and verify_lock:
-            freed = False
-            try:
-                k.lock(target="candidate")
-                freed = True
-                try:
-                    k.unlock(target="candidate")
-                except Exception:
-                    pass
-            except RPCError as e:
-                found = re.search(r"session-id[^0-9]*(\d+)", str(_json_safe(getattr(e, "info", None)) or ""))
-                holder = found.group(1) if found else None
-                print(f"stuck NETCONF session {session_id}: candidate lock still held"
-                      f"{' by session ' + holder if holder else ''}", file=sys.stderr)
     except Exception as e:
         print(f"stuck NETCONF session {session_id}: kill failed ({type(e).__name__})", file=sys.stderr)
     finally:
@@ -215,7 +187,6 @@ def _kill_stuck_session(conn, session_id, verify_lock=False):
                 k.close_session()
         except Exception:
             pass
-    return freed, holder
 
 
 def _has_capability(m, name: str) -> bool:
@@ -1312,83 +1283,6 @@ def _refusal_check(m, baseline_xml, window_seconds) -> dict:
     return outcome
 
 
-COMMIT_STUCK_ERROR = ("The switch did not finish the commit in time and its NETCONF session is stuck; "
-                      "NETCONF must be restarted on the switch (netconf-yang off, wait a few minutes, on) "
-                      "before the next run.")
-COMMIT_SELF_REVERT_NOTE = " If the switch did apply it, it removes it by itself at the confirm deadline."
-RPC_STUCK_ERROR = ("The switch did not answer in time and its NETCONF session is stuck; "
-                   "NETCONF must be restarted on the switch (netconf-yang off, wait a few minutes, on) "
-                   "before the next run.")
-COMMIT_TIMEOUT_FREED_ERROR = ("The switch did not finish the commit in time. Its stuck NETCONF session was "
-                              "cleared, so the next run can proceed; whether the change was applied is unknown.")
-RPC_TIMEOUT_FREED_ERROR = ("The switch did not answer in time. Its stuck NETCONF session was cleared, "
-                           "so the next run can proceed.")
-
-
-def _rpc_fields(e) -> dict:
-    """The device's own RPC error fields (never the config payload)."""
-    return {
-        "rpc_tag": _json_safe(getattr(e, "tag", None)),
-        "rpc_type": _json_safe(getattr(e, "type", None)),
-        "rpc_severity": _json_safe(getattr(e, "severity", None)),
-        "rpc_info": _json_safe(getattr(e, "info", None)),
-        "rpc_path": _json_safe(getattr(e, "path", None)),
-        "rpc_message": _json_safe(getattr(e, "message", None)),
-    }
-
-
-def _timed_out_failure(m, conn, device_name, drift_check, exc, commit_phase, persist_id=None) -> dict:
-    """An RPC timed out (ncclient TimeoutExpiredError): the session is stuck on
-    the device. Send NOTHING more on it (discard / unlock would each wait the
-    full timeout again, 931 s live instead of ~300 s). Drop our transport, try
-    one kill-session from a fresh session and prove the result by taking the
-    candidate lock there. Flagging the manager lets _session skip its own close
-    and kill. Returns the failure result with the stuck-session fields."""
-    session_id = getattr(m, "session_id", None)
-    try:
-        m._session.close()
-    except Exception:
-        pass
-    try:
-        m._stuck_handled = True
-    except Exception:
-        pass
-    freed, holder = _kill_stuck_session(conn, session_id, verify_lock=True)
-    # A holder named by the lock-denied reply (only asked after the kill was accepted)
-    # that is not the stuck session is someone else's session: a restart would cut it.
-    other = bool(holder) and str(holder) != str(session_id)
-    what = "finish the commit" if commit_phase else "answer"
-    if other:
-        error = (f"The switch did not {what} in time. Our stuck NETCONF session was cleared, but another "
-                 f"NETCONF session (id {holder}) now holds the candidate lock; wait until it is finished "
-                 "before the next run.")
-    elif freed:
-        error = COMMIT_TIMEOUT_FREED_ERROR if commit_phase else RPC_TIMEOUT_FREED_ERROR
-    else:
-        error = COMMIT_STUCK_ERROR if commit_phase else RPC_STUCK_ERROR
-    if commit_phase and persist_id:
-        error += COMMIT_SELF_REVERT_NOTE
-    failure = {
-        "success": False,
-        "host": conn["host"],
-        "device_name": device_name,
-        "error": error,
-        "error_type": type(exc).__name__,
-        "drift_check": drift_check,
-        "commit_timed_out": bool(commit_phase),
-        "session_freed": bool(freed or other),
-    }
-    if other:
-        failure["candidate_locked_by_other"] = True
-        failure["candidate_lock_holder_session"] = holder
-    else:
-        if not freed:
-            failure["netconf_restart_needed"] = True
-        if holder:
-            failure["candidate_lock_holder_session"] = holder
-    return failure
-
-
 def _send_config_xml(conn, args, config_xml) -> dict:
     """Push config_xml for real: lock candidate, discard any stray staged
     content, edit, commit. The supported flow is netconf-preview-config
@@ -1489,7 +1383,6 @@ def _send_config_xml(conn, args, config_xml) -> dict:
             if lock_error is not None:
                 return dict(_candidate_locked_result(conn, device_name, lock_error, lock_wait), drift_check=drift_check)
             unlocked = False
-            timed_out = False
             try:
                 # Baseline for the refused-commit check: the running config as it is
                 # before the edit (reused from the XML drift guard when that ran). A
@@ -1534,7 +1427,8 @@ def _send_config_xml(conn, args, config_xml) -> dict:
                             "error": f"candidate failed validation — not committed: {e}",
                             "error_type": "ValidationFailed",
                             "drift_check": drift_check,
-                            **_rpc_fields(e),
+                            "rpc_tag": getattr(e, "tag", None),
+                            "rpc_path": getattr(e, "path", None),
                             "committed": False,
                         }
 
@@ -1592,13 +1486,6 @@ def _send_config_xml(conn, args, config_xml) -> dict:
                         failure["persist_id"] = persist_id
                         failure["confirmed_commit_state"] = "unknown"
                     return failure
-                except TimeoutExpiredError as te:
-                    timed_out = True
-                    failure = _timed_out_failure(m, conn, device_name, drift_check, te, True, persist_id)
-                    if confirm_timeout:
-                        failure["persist_id"] = persist_id
-                        failure["confirmed_commit_state"] = "unknown"
-                    return failure
 
                 result = {
                     "success": True,
@@ -1618,10 +1505,6 @@ def _send_config_xml(conn, args, config_xml) -> dict:
                         "confirm_deadline_utc": deadline.strftime("%Y-%m-%d %H:%M:%S"),
                     })
                 return result
-            except TimeoutExpiredError as te:
-                # Timed out before the commit (discard / edit / validate): same stuck session.
-                timed_out = True
-                return _timed_out_failure(m, conn, device_name, drift_check, te, False)
             except Exception as inner:
                 try:
                     m.discard_changes()
@@ -1635,8 +1518,6 @@ def _send_config_xml(conn, args, config_xml) -> dict:
                     "error_type": type(inner).__name__,
                     "drift_check": drift_check,
                 }
-                if isinstance(inner, RPCError):
-                    failure.update(_rpc_fields(inner))
                 if confirm_timeout:
                     # If the commit reply was lost after the device applied it, the
                     # device state is unknown here. The persist_id lets a caller
@@ -1645,7 +1526,7 @@ def _send_config_xml(conn, args, config_xml) -> dict:
                     failure["confirmed_commit_state"] = "unknown"
                 return failure
             finally:
-                if not unlocked and not timed_out:
+                if not unlocked:
                     try:
                         m.unlock(target="candidate")
                     except Exception:
