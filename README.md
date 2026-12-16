@@ -167,7 +167,7 @@ sends the exact CLI line through the device's `config-ios-cli-rpc` instead.
   time and its NETCONF session is stuck; NETCONF must be restarted on the switch (netconf-yang
   off, wait a few minutes, on) before the next run."). If the lock is still held,
   `candidate_lock_holder_session` names the session when the device reports it. A confirmed
-  commit keeps `persist_id` and `confirmed_commit_state="unknown"`. Other failures (refused
+  commit keeps `persist_id` and `confirmed_commit_state="unknown"`, and its error text adds that the switch removes the change by itself at the confirm deadline. If the lock is held by a different session than the stuck one, `session_freed=true`, `candidate_locked_by_other=true` and the error says to wait for that session (no restart is requested). Other failures (refused
   commit, validation) still discard and unlock as before.
 - **RPC error details.** Validation and commit errors carry the device's `rpc_tag`, `rpc_type`,
   `rpc_severity`, `rpc_info`, `rpc_path`, `rpc_message` (device text only, never the config).

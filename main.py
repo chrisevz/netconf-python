@@ -1315,6 +1315,7 @@ def _refusal_check(m, baseline_xml, window_seconds) -> dict:
 COMMIT_STUCK_ERROR = ("The switch did not finish the commit in time and its NETCONF session is stuck; "
                       "NETCONF must be restarted on the switch (netconf-yang off, wait a few minutes, on) "
                       "before the next run.")
+COMMIT_SELF_REVERT_NOTE = " If the switch did apply it, it removes it by itself at the confirm deadline."
 RPC_STUCK_ERROR = ("The switch did not answer in time and its NETCONF session is stuck; "
                    "NETCONF must be restarted on the switch (netconf-yang off, wait a few minutes, on) "
                    "before the next run.")
@@ -1336,7 +1337,7 @@ def _rpc_fields(e) -> dict:
     }
 
 
-def _timed_out_failure(m, conn, device_name, drift_check, exc, commit_phase) -> dict:
+def _timed_out_failure(m, conn, device_name, drift_check, exc, commit_phase, persist_id=None) -> dict:
     """An RPC timed out (ncclient TimeoutExpiredError): the session is stuck on
     the device. Send NOTHING more on it (discard / unlock would each wait the
     full timeout again, 931 s live instead of ~300 s). Drop our transport, try
@@ -1353,21 +1354,38 @@ def _timed_out_failure(m, conn, device_name, drift_check, exc, commit_phase) -> 
     except Exception:
         pass
     freed, holder = _kill_stuck_session(conn, session_id, verify_lock=True)
+    # A holder named by the lock-denied reply (only asked after the kill was accepted)
+    # that is not the stuck session is someone else's session: a restart would cut it.
+    other = bool(holder) and str(holder) != str(session_id)
+    what = "finish the commit" if commit_phase else "answer"
+    if other:
+        error = (f"The switch did not {what} in time. Our stuck NETCONF session was cleared, but another "
+                 f"NETCONF session (id {holder}) now holds the candidate lock; wait until it is finished "
+                 "before the next run.")
+    elif freed:
+        error = COMMIT_TIMEOUT_FREED_ERROR if commit_phase else RPC_TIMEOUT_FREED_ERROR
+    else:
+        error = COMMIT_STUCK_ERROR if commit_phase else RPC_STUCK_ERROR
+    if commit_phase and persist_id:
+        error += COMMIT_SELF_REVERT_NOTE
     failure = {
         "success": False,
         "host": conn["host"],
         "device_name": device_name,
-        "error": (COMMIT_TIMEOUT_FREED_ERROR if commit_phase else RPC_TIMEOUT_FREED_ERROR) if freed
-                 else (COMMIT_STUCK_ERROR if commit_phase else RPC_STUCK_ERROR),
+        "error": error,
         "error_type": type(exc).__name__,
         "drift_check": drift_check,
         "commit_timed_out": bool(commit_phase),
-        "session_freed": bool(freed),
+        "session_freed": bool(freed or other),
     }
-    if not freed:
-        failure["netconf_restart_needed"] = True
-    if holder:
+    if other:
+        failure["candidate_locked_by_other"] = True
         failure["candidate_lock_holder_session"] = holder
+    else:
+        if not freed:
+            failure["netconf_restart_needed"] = True
+        if holder:
+            failure["candidate_lock_holder_session"] = holder
     return failure
 
 
@@ -1576,7 +1594,7 @@ def _send_config_xml(conn, args, config_xml) -> dict:
                     return failure
                 except TimeoutExpiredError as te:
                     timed_out = True
-                    failure = _timed_out_failure(m, conn, device_name, drift_check, te, True)
+                    failure = _timed_out_failure(m, conn, device_name, drift_check, te, True, persist_id)
                     if confirm_timeout:
                         failure["persist_id"] = persist_id
                         failure["confirmed_commit_state"] = "unknown"

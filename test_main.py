@@ -2599,6 +2599,46 @@ class CommitTimeoutTests(unittest.TestCase):
         self.assertIs(result["netconf_restart_needed"], True)
         self.assertEqual(result["error"], main.RPC_STUCK_ERROR)
 
+    def test_lock_held_by_another_session(self):
+        from ncclient.operations import TimeoutExpiredError
+        result, *_ = self._run(commit_error=TimeoutExpiredError("slow"), kill=(False, "99"))
+        self.assertIs(result["session_freed"], True)
+        self.assertIs(result["candidate_locked_by_other"], True)
+        self.assertEqual(result["candidate_lock_holder_session"], "99")
+        self.assertNotIn("netconf_restart_needed", result)
+        self.assertNotIn("restarted", result["error"])
+        self.assertEqual(result["error"],
+                         "The switch did not finish the commit in time. Our stuck NETCONF session was cleared, "
+                         "but another NETCONF session (id 99) now holds the candidate lock; wait until it is "
+                         "finished before the next run.")
+
+    def test_lock_held_by_another_session_rpc_variant(self):
+        from ncclient.operations import TimeoutExpiredError
+        result, *_ = self._run(edit_error=TimeoutExpiredError("slow"), kill=(False, "99"))
+        self.assertIn("did not answer in time", result["error"])
+        self.assertIs(result["candidate_locked_by_other"], True)
+        self.assertNotIn("netconf_restart_needed", result)
+
+    def test_holder_is_the_stuck_session_or_unknown_means_restart(self):
+        from ncclient.operations import TimeoutExpiredError
+        for holder in ("70", None):
+            result, *_ = self._run(commit_error=TimeoutExpiredError("slow"), kill=(False, holder))
+            self.assertIs(result["session_freed"], False)
+            self.assertIs(result["netconf_restart_needed"], True)
+            self.assertNotIn("candidate_locked_by_other", result)
+            self.assertEqual(result["error"], main.COMMIT_STUCK_ERROR)
+
+    def test_confirmed_commit_texts_get_the_self_revert_note(self):
+        from ncclient.operations import TimeoutExpiredError
+        note = " If the switch did apply it, it removes it by itself at the confirm deadline."
+        for kill, base in (((False, None), main.COMMIT_STUCK_ERROR), ((True, None), main.COMMIT_TIMEOUT_FREED_ERROR)):
+            result, *_ = self._run(commit_error=TimeoutExpiredError("slow"), confirm_timeout=600, kill=kill)
+            self.assertEqual(result["error"], base + note)
+            plain, *_ = self._run(commit_error=TimeoutExpiredError("slow"), kill=kill)
+            self.assertEqual(plain["error"], base)
+        result, *_ = self._run(edit_error=TimeoutExpiredError("slow"), confirm_timeout=600, kill=(False, None))
+        self.assertEqual(result["error"], main.RPC_STUCK_ERROR)
+
     def test_non_timeout_failure_still_discards_and_unlocks(self):
         result, m, killer, _ = self._run(commit_error=RuntimeError("boom"))
         self.assertEqual(result["error"], "boom")
