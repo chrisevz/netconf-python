@@ -463,9 +463,9 @@ decorators:
       type: object
       properties:
         timeout:
-          description: Seconds for the whole SSH read (connect, command, output). Defaults to 30.
+          description: Seconds for the whole SSH read (connect, command, output). Defaults to 60.
           type: integer
-          default: 30
+          default: 60
         window_seconds:
           description: Look back this many seconds from the newest line in the switch log. Defaults to 900. Empty = default.
           type: integer

@@ -3047,29 +3047,57 @@ class RefusedLinesMaskTests(unittest.TestCase):
         self.assertNotIn("Topsecret", json.dumps(r))
 
 
+class _Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        self.now += 0.01
+        return self.now
+
+
 class _FakeChannel:
-    """paramiko channel stand-in: recv() returns the queued chunks, then b'' (EOF) or raises socket.timeout."""
-    def __init__(self, chunks=(), then=b"", raise_timeout=False):
-        self.chunks, self.then, self.raise_timeout = list(chunks), then, raise_timeout
+    """paramiko channel stand-in. script items: bytes = data, float = a quiet gap (advances the fake clock and raises
+    socket.timeout). When the script is over: end="eof" returns b'' (exec), end="timeout" keeps timing out (shell)."""
+    def __init__(self, script=(), clock=None, end="eof"):
+        self.script, self.clock, self.end = list(script), clock, end
         self.sent = []
 
     def settimeout(self, t):
         pass
 
     def recv(self, n):
-        if self.chunks:
-            return self.chunks.pop(0)
-        if self.raise_timeout:
+        if self.script:
+            item = self.script.pop(0)
+        elif self.end == "eof":
+            return b""
+        else:
+            item = 1.0
+        if isinstance(item, float):
+            if self.clock:
+                self.clock.now += item
             raise _socket.timeout()
-        return self.then
+        return item
 
     def send(self, data):
         self.sent.append(data)
 
 
+_PROMPT = "switch1#"
+
+
+def _shell_script(cmd, output, prompt=_PROMPT):
+    """What an IOS XE shell prints: prompt, terminal-length echo + prompt, then the command echo, output, prompt."""
+    return [("\n" + prompt).encode(), 1.2,
+            ("terminal length 0\n" + prompt).encode(), 0.4,
+            (cmd + "\n").encode(), 3.0] + output + [prompt.encode(), 1.5]
+
+
 class RefusedLinesTests(unittest.TestCase):
     CONN = {"host": "192.0.2.10", "device_name": "switch1", "port": 830, "user": "u", "password": "pw-Zed-1",
             "timeout": 90, "lock_timeout": 30, "lock_poll_interval": 2.0}
+    SL = "show logging profile netconf-yang start last 16 minutes"
+    PLAIN = "show logging profile netconf-yang"
 
     @staticmethod
     def _args(**kw):
@@ -3079,18 +3107,23 @@ class RefusedLinesTests(unittest.TestCase):
             setattr(a, k, v)
         return a
 
-    def _client(self, exec_chunks=None, shell_chunks=None, connect_error=None, exec_error=None, shell_error=None,
-                exec_timeout=False):
+    def _client(self, exec_outputs=(), shell_script=None, connect_error=None, shell_error=None):
+        """exec_outputs: one entry per exec_command call: bytes (then EOF) or an Exception to raise."""
+        self.clock = _Clock()
         client = MagicMock()
         if connect_error:
             client.connect.side_effect = connect_error
-        stdout = MagicMock()
-        stdout.channel = _FakeChannel(exec_chunks or [], raise_timeout=exec_timeout)
-        if exec_error:
-            client.exec_command.side_effect = exec_error
-        else:
-            client.exec_command.return_value = (MagicMock(), stdout, MagicMock())
-        self.shell = _FakeChannel(shell_chunks or [b"x" * 0], then=b"")
+        outs = list(exec_outputs)
+
+        def exec_command(cmd, timeout=None):
+            o = outs.pop(0) if outs else b""
+            if isinstance(o, Exception):
+                raise o
+            stdout = MagicMock()
+            stdout.channel = _FakeChannel([o] if o else [], self.clock)
+            return MagicMock(), stdout, MagicMock()
+        client.exec_command.side_effect = exec_command
+        self.shell = _FakeChannel(shell_script or [], self.clock, end="timeout")
         if shell_error:
             client.invoke_shell.side_effect = shell_error
         else:
@@ -3098,17 +3131,23 @@ class RefusedLinesTests(unittest.TestCase):
         return client
 
     def _run(self, client, args=None, conn=None):
-        with patch.object(main.paramiko, "SSHClient", return_value=client):
+        with patch.object(main.paramiko, "SSHClient", return_value=client), \
+                patch.object(main.time, "monotonic", side_effect=self.clock):
             return main.refused_lines(conn or dict(self.CONN), args or self._args())
 
     def _read(self, text, conn=None, args=None):
-        return self._run(self._client(exec_chunks=[text.encode()]), args=args, conn=conn)
+        return self._run(self._client(exec_outputs=[text.encode()]), args=args, conn=conn)
+
+    @staticmethod
+    def _cmds(client):
+        return [c[0][0] for c in client.exec_command.call_args_list]
 
     # --- happy path and output shape
     def test_output_shape_and_values(self):
         r = self._read(_BARE_LOG)
         self.assertEqual(set(r), {"success", "host", "device_name", "read_ok", "refused_lines", "refused_lines_count",
-                                  "shown_count", "success_lines_count", "window_seconds"})
+                                  "shown_count", "success_lines_count", "window_seconds", "command_used",
+                                  "channel_used"})
         self.assertTrue(r["success"])
         self.assertTrue(r["read_ok"])
         self.assertEqual(r["refused_lines"], [
@@ -3117,24 +3156,32 @@ class RefusedLinesTests(unittest.TestCase):
             "no spanning-tree vlan-deprecated 1 priority 28672"])
         self.assertEqual((r["refused_lines_count"], r["shown_count"], r["success_lines_count"], r["window_seconds"]),
                          (3, 3, 3, 900))
+        self.assertEqual((r["command_used"], r["channel_used"]), ("start-last", "exec"))
+        self.assertNotIn("output_truncated", r)
         json.dumps(r)
 
-    def test_ssh_connect_args_and_exec_command(self):
-        client = self._client(exec_chunks=[_BARE_LOG.encode()])
+    def test_ssh_connect_args_and_bounded_exec_command(self):
+        client = self._client(exec_outputs=[_BARE_LOG.encode()])
         self._run(client)
-        _a, kw = client.connect.call_args
+        kw = client.connect.call_args[1]
         self.assertEqual(client.connect.call_args[0][0], "192.0.2.10")
         self.assertEqual(kw["port"], 22)
         self.assertEqual((kw["username"], kw["password"]), ("u", "pw-Zed-1"))
         self.assertFalse(kw["allow_agent"])
         self.assertFalse(kw["look_for_keys"])
-        self.assertEqual(kw["timeout"], 30)
-        self.assertEqual(client.exec_command.call_args[0][0], "show logging profile netconf-yang")
+        self.assertEqual(kw["timeout"], 60)
+        self.assertEqual(self._cmds(client), [self.SL])  # 900 s -> 15 + 1 minutes
         client.invoke_shell.assert_not_called()
         client.close.assert_called()
 
+    def test_minutes_follow_window_seconds(self):
+        for window, minutes in ((60, 2), (61, 3), (900, 16), (3600, 61)):
+            client = self._client(exec_outputs=[_BARE_LOG.encode()])
+            self._run(client, args=self._args(window_seconds=window))
+            self.assertEqual(self._cmds(client), [f"show logging profile netconf-yang start last {minutes} minutes"])
+
     def test_host_key_policy_is_auto_add_like_netconf_session(self):
-        client = self._client(exec_chunks=[_BARE_LOG.encode()])
+        client = self._client(exec_outputs=[_BARE_LOG.encode()])
         self._run(client)
         self.assertIsInstance(client.set_missing_host_key_policy.call_args[0][0], _paramiko.AutoAddPolicy)
 
@@ -3164,61 +3211,88 @@ class RefusedLinesTests(unittest.TestCase):
 
     def test_empty_or_bad_inputs_fall_back_to_defaults(self):
         for kw in ({"timeout": "", "window_seconds": "", "max_lines": ""}, {"timeout": 0, "window_seconds": -5, "max_lines": 0}):
-            client = self._client(exec_chunks=[_BARE_LOG.encode()])
+            client = self._client(exec_outputs=[_BARE_LOG.encode()])
             r = self._run(client, args=self._args(**kw))
             self.assertTrue(r["read_ok"])
             self.assertEqual(r["window_seconds"], 900)
-            self.assertEqual(client.connect.call_args[1]["timeout"], 30)
+            self.assertEqual(client.connect.call_args[1]["timeout"], 60)
 
     def test_no_failures_in_window_is_a_good_read(self):
         r = self._read("14:00:00.000 cmd: 'good' SUCCESS\n")
         self.assertTrue(r["read_ok"])
         self.assertEqual((r["refused_lines"], r["refused_lines_count"], r["success_lines_count"]), ([], 0, 1))
 
-    # --- exec empty -> shell
-    def test_exec_empty_falls_back_to_shell(self):
-        shell_out = ("terminal length 0\nswitch1#show logging profile netconf-yang\n" + _BARE_LOG + "switch1#").encode()
-        client = self._client(exec_chunks=[], shell_chunks=[shell_out])
-        with patch.object(main.time, "sleep"):
-            r = self._run(client)
+    # --- bounded command, then plain
+    def test_start_last_rejected_then_plain_is_sent_once(self):
+        client = self._client(exec_outputs=[b"% Invalid input detected at '^' marker.\n", _BARE_LOG.encode()])
+        r = self._run(client)
         self.assertTrue(r["read_ok"], r)
+        self.assertEqual((r["command_used"], r["channel_used"]), ("plain", "exec"))
+        self.assertEqual(self._cmds(client), [self.SL, self.PLAIN])
+        client.invoke_shell.assert_not_called()  # an answered "invalid input" is not retried in the shell
+
+    def test_start_last_nothing_usable_then_plain(self):
+        client = self._client(exec_outputs=[b"header only, no log lines\n", _BARE_LOG.encode()])
+        r = self._run(client)
+        self.assertEqual(r["command_used"], "plain")
+        self.assertEqual(self._cmds(client), [self.SL, self.PLAIN])
+
+    def test_only_these_commands_are_ever_sent(self):
+        client = self._client(exec_outputs=[b"", b""], shell_error=_paramiko.SSHException("x"))
+        self._run(client)
+        self.assertEqual(self._cmds(client), [self.SL, self.PLAIN])
+
+    # --- shell fallback
+    def test_exec_empty_falls_back_to_shell(self):
+        client = self._client(exec_outputs=[b""], shell_script=_shell_script(self.SL, [_BARE_LOG.encode()]))
+        r = self._run(client)
+        self.assertTrue(r["read_ok"], r)
+        self.assertEqual((r["command_used"], r["channel_used"]), ("start-last", "shell"))
         self.assertEqual(r["refused_lines_count"], 3)
         client.invoke_shell.assert_called_once()
-        self.assertEqual(self.shell.sent, ["terminal length 0\n", "show logging profile netconf-yang\n"])
+        self.assertEqual(self.shell.sent, ["terminal length 0\n", self.SL + "\n"])
 
     def test_exec_error_falls_back_to_shell(self):
-        shell_out = (_BARE_LOG + "switch1#").encode()
-        client = self._client(exec_error=_paramiko.SSHException("channel closed"), shell_chunks=[shell_out])
+        client = self._client(exec_outputs=[_paramiko.SSHException("channel closed")],
+                              shell_script=_shell_script(self.SL, [_BARE_LOG.encode()]))
+        r = self._run(client)
+        self.assertEqual((r["read_ok"], r["channel_used"]), (True, "shell"))
+
+    def test_shell_slow_output_start_does_not_stop_at_the_first_prompt(self):
+        # >1 s of silence after the terminal-length prompt and after the echo: must keep waiting
+        script = _shell_script(self.SL, [b"14:03:41.492 cmd: 'bad one' FAILURE\n"])
+        script.insert(5, 2.5)
+        client = self._client(exec_outputs=[b""], shell_script=script)
         r = self._run(client)
         self.assertTrue(r["read_ok"], r)
-        self.assertEqual(r["refused_lines_count"], 3)
+        self.assertEqual(r["refused_lines"], ["bad one"])
 
-    def test_shell_read_stops_at_prompt_when_the_session_stays_open(self):
-        shell_out = (_BARE_LOG + "switch1#").encode()
-        client = self._client(exec_chunks=[])
-        self.shell = _FakeChannel([shell_out], raise_timeout=True)
-        client.invoke_shell.return_value = self.shell
-        n = [0.0]
+    def test_shell_chunk_ending_in_angle_bracket_mid_output_does_not_stop(self):
+        out = [b"14:03:41.492 cmd: 'bad one' FAILURE\n14:03:41.493 note <x>", 1.5,
+               b"\n14:03:41.494 cmd: 'bad two' FAILURE\n"]
+        client = self._client(exec_outputs=[b""], shell_script=_shell_script(self.SL, out))
+        r = self._run(client)
+        self.assertEqual(r["refused_lines"], ["bad one", "bad two"])
 
-        def tick():
-            n[0] += 0.4
-            return n[0]
-        with patch.object(main.time, "monotonic", side_effect=tick):
-            r = self._run(client)
-        self.assertTrue(r["read_ok"], r)
-        self.assertEqual(r["refused_lines_count"], 3)
+    def test_shell_stops_only_at_the_exact_prompt_after_the_echo(self):
+        # another prompt-looking line mid-output ("other#") is not the learned prompt
+        out = [b"14:03:41.492 cmd: 'bad one' FAILURE\nother#", 1.5, b"\n14:03:41.494 cmd: 'bad two' FAILURE\n"]
+        client = self._client(exec_outputs=[b""], shell_script=_shell_script(self.SL, out))
+        self.assertEqual(self._run(client)["refused_lines_count"], 2)
+
+    def test_shell_bounded_rejected_then_plain_in_same_shell(self):
+        script = (_shell_script(self.SL, [b"% Invalid input detected at '^' marker.\n"])
+                  + [(self.PLAIN + "\n").encode(), 0.2, _BARE_LOG.encode(), _PROMPT.encode(), 1.5])
+        client = self._client(exec_outputs=[b"", b""], shell_script=script)
+        r = self._run(client)
+        self.assertEqual((r["read_ok"], r["command_used"], r["channel_used"]), (True, "plain", "shell"))
+        self.assertEqual(self.shell.sent, ["terminal length 0\n", self.SL + "\n", self.PLAIN + "\n"])
+        client.invoke_shell.assert_called_once()
 
     def test_shell_also_fails(self):
-        client = self._client(exec_chunks=[], shell_error=_paramiko.SSHException("no shell"))
+        client = self._client(exec_outputs=[b"", b""], shell_error=_paramiko.SSHException("no shell"))
         r = self._run(client)
-        self.assertFalse(r["read_ok"])
-        self.assertEqual(r["error_type"], "ReadFailed")
-
-    def test_nothing_but_the_one_command_is_sent_on_exec(self):
-        client = self._client(exec_chunks=[_BARE_LOG.encode()])
-        self._run(client)
-        self.assertEqual(client.exec_command.call_count, 1)
-        client.invoke_shell.assert_not_called()
+        self._assert_failed(r, "ReadFailed")
 
     # --- failures
     def _assert_failed(self, r, error_type, secret="pw-Zed-1"):
@@ -3228,6 +3302,7 @@ class RefusedLinesTests(unittest.TestCase):
         self.assertTrue(r["error"])
         self.assertEqual((r["refused_lines"], r["refused_lines_count"], r["shown_count"], r["success_lines_count"]),
                          ([], 0, 0, 0))
+        self.assertNotIn("command_used", r)
         self.assertNotIn(secret, json.dumps(r))
 
     def test_auth_failure(self):
@@ -3244,18 +3319,16 @@ class RefusedLinesTests(unittest.TestCase):
     def test_connect_timeout(self):
         self._assert_failed(self._run(self._client(connect_error=_socket.timeout("timed out"))), "Timeout")
 
-    def test_read_timeout(self):
-        client = self._client(exec_timeout=True)
-        ticks = iter(range(0, 1000, 20))
-        with patch.object(main.time, "monotonic", side_effect=lambda: next(ticks)):
-            r = self._run(client)
-        self._assert_failed(r, "Timeout")
+    def test_read_timeout_in_shell(self):
+        client = self._client(exec_outputs=[b""], shell_script=[])  # shell never prints a prompt
+        self._assert_failed(self._run(client), "Timeout")
 
     def test_no_log_lines(self):
-        self._assert_failed(self._read("switch1#\nno entries\n"), "NoLogLines")
+        self._assert_failed(self._run(self._client(exec_outputs=[b"switch1#\nno entries\n"] * 2)), "NoLogLines")
 
     def test_not_iosxe_command_rejected(self):
-        self._assert_failed(self._read("% Invalid input detected at '^' marker.\n"), "NotSupported")
+        bad = b"% Invalid input detected at '^' marker.\n"
+        self._assert_failed(self._run(self._client(exec_outputs=[bad, bad])), "NotSupported")
 
     def test_unexpected_error_is_contained(self):
         with patch.object(main, "_ssh_show_log", side_effect=RuntimeError("boom pw-Zed-1")):
@@ -3271,19 +3344,33 @@ class RefusedLinesTests(unittest.TestCase):
         r = main._refused_lines_failure(self.CONN, "switch1", 900, "X", "login failed for pw-Zed-1")
         self.assertNotIn("pw-Zed-1", json.dumps(r))
 
-    # --- size cap
-    def test_output_size_cap(self):
-        chunk = (b"14:00:00.000 cmd: 'x' SUCCESS\n" * 1000)
-        client = self._client(exec_chunks=[chunk] * 200)
-        with patch.object(main, "_REFUSED_MAX_BYTES", 1024 * 1024):
+    # --- rolling tail instead of a size failure
+    def test_large_output_keeps_the_tail_and_flags_truncation(self):
+        junk = b"00:00:00.000 cmd: 'junk line' FAILURE\n" * 100
+        tail = b"14:00:00.000 cmd: 'last bad' FAILURE\n14:00:01.000 cmd: 'last good' SUCCESS\n"
+        client = self._client(exec_outputs=[junk + tail])
+        with patch.object(main, "_REFUSED_MAX_BYTES", 1000):
             r = self._run(client)
-        self._assert_failed(r, "OutputTooLarge")
+        self.assertTrue(r["read_ok"], r)
+        self.assertTrue(r["output_truncated"])
+        self.assertEqual(r["refused_lines"], ["last bad"])
+        self.assertEqual(r["success_lines_count"], 1)
 
-    def test_channel_reader_cap_direct(self):
+    def test_truncated_first_partial_line_is_ignored(self):
+        # the cut lands inside a line that would otherwise parse as a recent failure
+        data = b"zzzz 14:00:00.000 cmd: 'half' FAILURE\n" + b"14:00:05.000 cmd: 'whole' FAILURE\n"
+        text = main._parse_netconf_log(data.decode().split("\n", 1)[1], 900)
+        self.assertEqual(text["failures"], ["whole"])
+
+    def test_channel_reader_keeps_rolling_tail(self):
         ch = _FakeChannel([b"a" * 600, b"b" * 600])
-        with self.assertRaises(main._RefusedReadError) as cm:
-            main._read_ssh_channel(ch, main.time.monotonic() + 60, 1000)
-        self.assertEqual(cm.exception.error_type, "OutputTooLarge")
+        text, truncated = main._read_ssh_channel(ch, main.time.monotonic() + 60, 1000)
+        self.assertTrue(truncated)
+        self.assertEqual(text, "a" * 400 + "b" * 600)
+
+    def test_channel_reader_small_output_not_truncated(self):
+        text, truncated = main._read_ssh_channel(_FakeChannel([b"abc"]), main.time.monotonic() + 60, 1000)
+        self.assertEqual((text, truncated), ("abc", False))
 
 
 class RefusedLinesArgsTests(unittest.TestCase):

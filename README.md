@@ -48,7 +48,7 @@ Each service reads the device from the gateway inventory and returns JSON with `
 | `netconf-send-cli-lines` | Sends allow-listed CLI lines through the IOS XE CLI-over-NETCONF RPC (IOS XE only) | `cli_lines`, `lock_timeout` | `mode`, `sent`, `lines_sent`, `undo_lines`, `before`, `verified`, `timings` |
 | `netconf-save-config` | Copies running to startup (write memory) | - | `method` |
 | `netconf-existing-config-check` | Read-only: does the device already carry configuration? (IOS XE only) | optional `spare_ports` (comma-separated interface names) | `found`, `findings` (at most 20), `findings_total`; with `spare_ports` also `spare_in_use` |
-| `netconf-refused-lines` | Read-only: which CLI lines did the switch refuse in its latest NETCONF commit? Reads the switch's own log over SSH (IOS XE only) | optional `timeout` (default 30), `window_seconds` (default 900), `max_lines` (default 30) | `read_ok`, `refused_lines`, `refused_lines_count`, `shown_count`, `success_lines_count`, `window_seconds`, `error` |
+| `netconf-refused-lines` | Read-only: which CLI lines did the switch refuse in its latest NETCONF commit? Reads the switch's own log over SSH (IOS XE only) | optional `timeout` (default 60), `window_seconds` (default 900), `max_lines` (default 30) | `read_ok`, `refused_lines`, `refused_lines_count`, `shown_count`, `success_lines_count`, `window_seconds`, `command_used`, `channel_used`, `error` |
 
 ## netconf-refused-lines
 
@@ -57,9 +57,15 @@ log names every refused CLI line: `show logging profile netconf-yang` marks each
 `SUCCESS` and each refused one `FAILURE`. NETCONF has no RPC that runs a show command on
 17.15/17.18, so this service reads that log over SSH.
 
-- **Read-only.** It runs exactly one command, `show logging profile netconf-yang`, first on an SSH
-  exec channel, then (if that returns nothing or fails) in an interactive shell after
-  `terminal length 0`. It sends nothing else and changes nothing on the switch.
+- **Read-only.** It first runs `show logging profile netconf-yang start last <M> minutes`
+  (M = window_seconds/60 rounded up, plus 1) so the switch decodes only recent logs; if the switch
+  answers `% Invalid input` or nothing usable, it runs the plain `show logging profile netconf-yang`
+  once. Each command goes on an SSH exec channel first, then (if that returns nothing or fails) in an
+  interactive shell after `terminal length 0`. In the shell it learns the exact prompt and stops only
+  when the text after the command echo ends with that prompt. It sends nothing else and changes
+  nothing on the switch.
+- **Privilege.** The SSH user needs enough privilege to run the show command (privilege 15 in
+  practice); if not, `read_ok` is false.
 - **SSH needs the gateway allowed on the vty ACL.** SSH is port 22 on the same host, with the same
   user and password the driver uses for NETCONF (the host key is not checked, like the NETCONF
   session). If the vty ACL or the SSH server blocks the gateway, the call returns `read_ok=false`.
@@ -71,14 +77,16 @@ log names every refused CLI line: `show logging profile netconf-yang` marks each
 - **Masked.** Keys, passwords, secrets, SNMP communities (including `snmp-server host <ip> ...
   <community>`), SNMP user passphrases, TACACS/RADIUS/NTP/OSPF/IKE keys, pre-shared keys and long
   hash or token strings become `<MASKED>` before anything is returned. Lines are cut at 300 characters.
-- **Bounded.** `timeout` (default 30 s) covers the whole read; output above 5 MB is refused
-  (`OutputTooLarge`).
+- **Bounded.** `timeout` (default 60 s, the switch can be slow to decode its logs) covers the whole
+  read. Only the last 5 MB of output is kept (the newest lines are at the end); when older output was
+  dropped the result has `output_truncated: true`.
 - **Output.** `success` (true when the service ran, also for a failed read), `read_ok`,
   `refused_lines` (masked, in log order, exact duplicates dropped, at most `max_lines`, default 30),
   `refused_lines_count` (total after dedupe), `shown_count`, `success_lines_count` (applied lines
-  in the window), `window_seconds`. When `read_ok` is false: `error` (short plain text, never a
+  in the window), `window_seconds`, `command_used` (`start-last` or `plain`), `channel_used` (`exec` or
+  `shell`) and, only when it happened, `output_truncated: true`. When `read_ok` is false: `error` (short plain text, never a
   secret) and `error_type` (`AuthenticationFailed`, `ConnectionFailed`, `Timeout`, `ReadFailed`,
-  `OutputTooLarge`, `NotSupported`, `NoLogLines`, `SshUnavailable`).
+  `NotSupported`, `NoLogLines`, `SshUnavailable`).
 - **Empty values.** All three inputs are optional; an empty value means the default.
 
 ## netconf-send-cli-lines
