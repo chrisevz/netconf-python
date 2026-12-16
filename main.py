@@ -1193,91 +1193,6 @@ def _preview_config(conn, args, config_xml) -> dict:
                 "committed": False}
 
 
-REFUSAL_POLL_SECONDS = 10
-REFUSAL_CHECK_DEFAULT_SECONDS = 150
-
-
-def _json_safe(value):
-    """RPC error fields (notably rpc_info) can be an lxml element or dict; the
-    result is printed with json.dumps, so anything not a plain scalar is
-    stringified rather than risking a serialisation crash on the failure path."""
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    try:
-        if isinstance(value, _etree._Element):
-            return _etree.tostring(value).decode()
-    except Exception:
-        pass
-    try:
-        return str(value)
-    except Exception:
-        return None
-
-
-def _section_fingerprints(xml_text) -> dict:
-    """{section name: canonical serialisation} for a get-config reply: the
-    children of <native> by local name, plus the other children of <data>.
-    Same-named siblings are concatenated in document order. Values stay inside
-    this dict; callers only ever report the NAMES."""
-    root = _etree.fromstring(xml_text.encode())
-    groups = {}
-
-    def add(el):
-        groups.setdefault(_ln(el), []).append(_etree.tostring(el, method="c14n"))
-
-    for child in root:
-        if not isinstance(child.tag, str):
-            continue
-        if _ln(child) == "native":
-            for sub in child:
-                if isinstance(sub.tag, str):
-                    add(sub)
-        else:
-            add(child)
-    return {name: b"".join(parts) for name, parts in groups.items()}
-
-
-def _changed_section_names(before_xml, after_xml) -> list:
-    """Sorted NAMES of the top-level sections that differ between two running
-    config XML texts (a section on one side only counts). Never any value. If
-    either text cannot be parsed the names are unknown: an empty list."""
-    try:
-        before = _section_fingerprints(before_xml)
-        after = _section_fingerprints(after_xml)
-    except Exception:
-        return []
-    return sorted(n for n in set(before) | set(after) if before.get(n) != after.get(n))
-
-
-def _refusal_check(m, baseline_xml, window_seconds) -> dict:
-    """After a refused commit, find out whether the device left running PARTLY
-    CHANGED. The switch undoes a refused change itself, but that undo can fail
-    too, and NETCONF only shows the real running config after its own resync
-    (DMI SYNC_START ~1 s after the failure, SYNC_COMPLETE ~60 s later). So poll
-    running every REFUSAL_POLL_SECONDS for up to window_seconds and compare
-    against the baseline taken before the edit. A different hash = half-applied
-    (with section NAMES only). No difference in the window, no baseline or a
-    skipped check = "unknown", never false: the NETCONF view may still be stale.
-    Read errors while polling just mean "not yet"."""
-    outcome = {"half_applied": "unknown", "refusal_check_seconds": window_seconds}
-    if baseline_xml is None or window_seconds <= 0:
-        return outcome
-    baseline_hash = _text_hash(baseline_xml)
-    deadline = time.monotonic() + window_seconds
-    while time.monotonic() < deadline:
-        time.sleep(max(0, min(REFUSAL_POLL_SECONDS, deadline - time.monotonic())))
-        try:
-            current_xml = _get_config_xml(m, "running")
-            if _text_hash(current_xml) == baseline_hash:
-                continue
-        except Exception:
-            continue
-        outcome["half_applied"] = True
-        outcome["changed_sections"] = _changed_section_names(baseline_xml, current_xml)
-        return outcome
-    return outcome
-
-
 def _send_config_xml(conn, args, config_xml) -> dict:
     """Push config_xml for real: lock candidate, discard any stray staged
     content, edit, commit. The supported flow is netconf-preview-config
@@ -1304,10 +1219,6 @@ def _send_config_xml(conn, args, config_xml) -> dict:
     expect_running_hash = getattr(args, "expect_running_hash", None)
     confirm_timeout = getattr(args, "confirm_timeout", None)
     persist_id = uuid.uuid4().hex if confirm_timeout else None
-    refusal_check_seconds = getattr(args, "refusal_check_seconds", None)
-    if not isinstance(refusal_check_seconds, int) or isinstance(refusal_check_seconds, bool):
-        refusal_check_seconds = REFUSAL_CHECK_DEFAULT_SECONDS
-    current_running_xml = None
 
     try:
         with _session(conn) as m:
@@ -1377,26 +1288,7 @@ def _send_config_xml(conn, args, config_xml) -> dict:
             lock_wait, lock_error = _try_candidate_lock(m, conn)
             if lock_error is not None:
                 return dict(_candidate_locked_result(conn, device_name, lock_error, lock_wait), drift_check=drift_check)
-            unlocked = False
             try:
-                # Baseline for the refused-commit check: the running config as it is
-                # before the edit (reused from the XML drift guard when that ran). A
-                # failed read must never stop or change the push: no baseline only
-                # means the check later answers "unknown".
-                # IOS XE only: the half-applied undo is the IOS XE DMI mechanism, and on
-                # NX-OS this read pulls the whole System tree on every push. Platform
-                # detection reads only the hello capabilities, no extra RPC. On NX-OS the
-                # window is reported as 0 (check not run).
-                is_nxos = _detect_platform(m) == "nxos"
-                check_window = 0 if is_nxos else refusal_check_seconds
-                baseline_xml = None if is_nxos else current_running_xml
-                if baseline_xml is None and not is_nxos:
-                    try:
-                        baseline_xml = _get_config_xml(m, "running")
-                        _text_hash(baseline_xml)
-                    except Exception:
-                        baseline_xml = None
-
                 # IOS XE's candidate is a single global datastore, not per-session.
                 # The lock grants exclusive write access; it does NOT guarantee an
                 # empty candidate. Without this, edit_config stacks on top of
@@ -1427,60 +1319,17 @@ def _send_config_xml(conn, args, config_xml) -> dict:
                             "committed": False,
                         }
 
-                try:
-                    if confirm_timeout:
-                        # Take the timestamp BEFORE the commit: the device starts its
-                        # timer while processing the commit, so a deadline computed
-                        # from before the call can only be earlier than the real one,
-                        # never later.
-                        started = datetime.now(timezone.utc)
-                        commit_reply = m.commit(confirmed=True, timeout=str(confirm_timeout),
-                                                persist=persist_id)
-                        deadline = started + timedelta(seconds=confirm_timeout)
-                    else:
-                        commit_reply = m.commit()
-                except RPCError as refused:
-                    # The device refused lines at APPLY time. Its own undo can fail
-                    # too and leave running partly changed, so look (see
-                    # _refusal_check). Only a refused commit gets this: edit and
-                    # validate errors and timeouts keep their old results.
-                    try:
-                        m.discard_changes()
-                    except Exception:
-                        pass
-                    if baseline_xml is not None and check_window > 0:
-                        # free the candidate lock before waiting up to minutes
-                        try:
-                            m.unlock(target="candidate")
-                        except Exception:
-                            pass
-                        unlocked = True
-                    check = _refusal_check(m, baseline_xml, check_window)
-                    failure = {
-                        "success": False,
-                        "host": conn["host"],
-                        "device_name": device_name,
-                        "error": str(refused),
-                        "error_type": "RPCError",
-                        "drift_check": drift_check,
-                        "apply_refused": True,
-                        "half_applied": check["half_applied"],
-                    }
-                    if "changed_sections" in check:
-                        failure["changed_sections"] = check["changed_sections"]
-                    failure["refusal_check_seconds"] = check["refusal_check_seconds"]
-                    failure.update({
-                        "rpc_tag": _json_safe(getattr(refused, "tag", None)),
-                        "rpc_type": _json_safe(getattr(refused, "type", None)),
-                        "rpc_severity": _json_safe(getattr(refused, "severity", None)),
-                        "rpc_info": _json_safe(getattr(refused, "info", None)),
-                        "rpc_path": _json_safe(getattr(refused, "path", None)),
-                        "rpc_message": _json_safe(getattr(refused, "message", None)),
-                    })
-                    if confirm_timeout:
-                        failure["persist_id"] = persist_id
-                        failure["confirmed_commit_state"] = "unknown"
-                    return failure
+                if confirm_timeout:
+                    # Take the timestamp BEFORE the commit: the device starts its
+                    # timer while processing the commit, so a deadline computed
+                    # from before the call can only be earlier than the real one,
+                    # never later.
+                    started = datetime.now(timezone.utc)
+                    commit_reply = m.commit(confirmed=True, timeout=str(confirm_timeout),
+                                            persist=persist_id)
+                    deadline = started + timedelta(seconds=confirm_timeout)
+                else:
+                    commit_reply = m.commit()
 
                 result = {
                     "success": True,
@@ -1521,11 +1370,10 @@ def _send_config_xml(conn, args, config_xml) -> dict:
                     failure["confirmed_commit_state"] = "unknown"
                 return failure
             finally:
-                if not unlocked:
-                    try:
-                        m.unlock(target="candidate")
-                    except Exception:
-                        pass
+                try:
+                    m.unlock(target="candidate")
+                except Exception:
+                    pass
 
     except RPCError as e:
         return {"success": False, "host": conn["host"], "device_name": device_name,
@@ -2364,11 +2212,6 @@ def build_parser() -> argparse.ArgumentParser:
                              "confirmed commit: the device rolls the change back on its own unless "
                              "netconf-confirm-commit is called with the returned persist_id in time. "
                              "Unset = plain commit.")
-    parser.add_argument("--refusal_check_seconds", "--refusal-check-seconds", dest="refusal_check_seconds",
-                        type=_optional_int, default=None,
-                        help="netconf-send-config-xml only — optional, seconds (default 150, 0 = skip). "
-                             "When the device refuses the commit, poll running config this long to see "
-                             "whether the failed undo left it partly changed (half_applied).")
     parser.add_argument("--persist_id", "--persist-id", dest="persist_id", default=None,
                         help="netconf-confirm-commit / netconf-cancel-commit — the persist_id "
                              "returned by the netconf-send-config-xml call that started the confirmed commit.")
