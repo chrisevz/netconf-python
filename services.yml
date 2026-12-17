@@ -1,11 +1,12 @@
 ---
 # Gateway service file for the netconf-python driver: 10 decorators, 10 services.
-# Set on EVERY service:
+# Before importing, set on EVERY service:
 #   repository:        the name of your gateway's repository entry that holds this code
 #                      (that entry carries the URL, the branch or commit and the login)
 #   working-directory: the folder that holds main.py and requirements.txt, relative to
 #                      the repository root ("" = repository root)
 # The gateway installs requirements.txt from working-directory on its own.
+# Import with Force (Gateway Manager import screen, YAML) or: iagctl db import services.yml --force
 
 decorators:
   - name: netconf-is-alive-input
