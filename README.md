@@ -240,3 +240,45 @@ sends the exact CLI line through the device's `config-ios-cli-rpc` instead.
 - Inventory node attributes: `itential_host`, `itential_user`, `itential_password`, and
   optionally `itential_driver_options.netconf` (`port`, `timeout`, `lock_timeout`,
   `lock_poll_interval`).
+
+## Import into IAG5
+
+1. Put this code in your own repository. Keep `requirements.txt` in the same folder as
+   `main.py`: the gateway installs the packages from the service's working directory.
+2. `services.yml` holds the 10 decorators and 10 services and no `repositories` block.
+   Each service names a repository entry that already exists on the gateway
+   (`repository:`); that entry holds the URL, the branch or commit (`reference`) and the
+   login, so the same file works on every gateway cluster. The gateway pulls the
+   repository on every service run, so a branch reference deploys every merge at once.
+3. Set `repository:` to your gateway's repository entry name and `working-directory:` to
+   the folder that holds `main.py` (relative to the repository root).
+4. Import `services.yml` with Force: in Gateway Manager (the import screen accepts YAML),
+   or `iagctl db import services.yml --force`.
+5. Import adds and replaces by name but never deletes. List what the gateway has with
+   `iagctl get services` and `iagctl get decorators`, and remove anything no longer in
+   `services.yml`. Check workflow bindings before deleting a service. Delete services
+   first, then their decorators (delete does not check references):
+   ```bash
+   iagctl delete service <name>
+   iagctl delete decorator <name>
+   ```
+   Older iagctl versions take `iagctl delete service python-script <name>`.
+
+### Upgrading a gateway that already has these services
+
+Service names have not changed. A gateway imported before the rename of
+`netconf-send-config-xml` still sends the old internal op name `netconf-send-command`.
+`main.py` accepts it, so nothing breaks before you re-import.
+
+## Run locally and test
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+
+NETCONF_OP=netconf-is-alive python main.py --host 192.0.2.1 --user admin --password "$PASS"
+NETCONF_OP=netconf-preview-config python main.py --host 192.0.2.1 --user admin \
+  --password "$PASS" --config_xml '<config>...</config>'
+
+python3 -m unittest test_main      # offline, no device needed
+```
