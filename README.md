@@ -243,17 +243,20 @@ sends the exact CLI line through the device's `config-ios-cli-rpc` instead.
 
 ## Import into IAG5
 
-1. Put this code in your own repository.
-2. In `import.yaml`, set `url` to that repository and `reference` to a release tag. The
-   gateway pulls the repository on every service run, so a branch reference would deploy
-   every merge immediately.
-3. Import, then check the services:
-   ```bash
-   iagctl db import import.yaml --repository netconf-python --force
-   ```
-4. Import adds and replaces by name but never deletes. List what the gateway has with
+1. Put this code in your own repository. Keep `requirements.txt` in the same folder as
+   `main.py`: the gateway installs the packages from the service's working directory.
+2. `services.yml` holds the 10 decorators and 10 services and no `repositories` block.
+   Each service names a repository entry that already exists on the gateway
+   (`repository:`); that entry holds the URL, the branch or commit (`reference`) and the
+   login, so the same file works on every gateway cluster. The gateway pulls the
+   repository on every service run, so a branch reference deploys every merge at once.
+3. Set `repository:` to your gateway's repository entry name and `working-directory:` to
+   the folder that holds `main.py` (relative to the repository root).
+4. Import `services.yml` with Force: in Gateway Manager (the import screen accepts YAML),
+   or `iagctl db import services.yml --force`.
+5. Import adds and replaces by name but never deletes. List what the gateway has with
    `iagctl get services` and `iagctl get decorators`, and remove anything no longer in
-   `import.yaml`. Check workflow bindings before deleting a service. Delete services
+   `services.yml`. Check workflow bindings before deleting a service. Delete services
    first, then their decorators (delete does not check references):
    ```bash
    iagctl delete service <name>
