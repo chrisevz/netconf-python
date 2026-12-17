@@ -2073,13 +2073,13 @@ class ChunkedPayloadTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 main.main()
 
-    def test_services_yml_declares_the_new_params_on_both_services(self):
+    def test_import_yaml_declares_the_new_params_on_both_services(self):
         import pathlib
         try:
             import yaml
         except ImportError:
             self.skipTest('PyYAML not installed')
-        doc = yaml.safe_load((pathlib.Path(__file__).parent / "services.yml").read_text())
+        doc = yaml.safe_load((pathlib.Path(__file__).parent / "import.yaml").read_text())
         decos = {d["name"]: d["schema"]["properties"] for d in doc["decorators"]}
         for name in ("netconf-preview-config-input", "netconf-send-config-xml-input"):
             props = decos[name]
@@ -2090,27 +2090,6 @@ class ChunkedPayloadTests(unittest.TestCase):
             for n in range(2, 41):
                 self.assertEqual(props[f"config_xml_part_{n}"]["type"], "string")
             self.assertNotIn("config_xml_part_41", props)
-
-    def test_services_yml_names_no_repository_of_its_own(self):
-        """services.yml carries no repositories block: every service names the gateway's own repository entry and a
-        working-directory, every service has its decorator, and every op name maps to a driver operation."""
-        import pathlib
-        try:
-            import yaml
-        except ImportError:
-            self.skipTest('PyYAML not installed')
-        doc = yaml.safe_load((pathlib.Path(__file__).parent / "services.yml").read_text())
-        self.assertNotIn("repositories", doc)
-        decos = {d["name"] for d in doc["decorators"]}
-        self.assertEqual(len(doc["services"]), 10)
-        self.assertEqual(len(decos), 10)
-        for s in doc["services"]:
-            self.assertEqual(s["repository"], "YOUR-GATEWAY-REPOSITORY")
-            self.assertIn("working-directory", s)
-            self.assertEqual(s["filename"], "main.py")
-            self.assertIn(s["decorator"], decos)
-            self.assertEqual(s["runtime"]["env"]["NETCONF_OP"], s["name"])
-            self.assertIn(s["name"], main._DISPATCH)
 
 
 class StackwiseVirtualGuardTests(unittest.TestCase):

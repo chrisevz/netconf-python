@@ -1,12 +1,12 @@
 ---
-# Gateway service file for the netconf-python driver: 10 decorators, 10 services.
-# Before importing, set on EVERY service:
-#   repository:        the name of your gateway's repository entry that holds this code
-#                      (that entry carries the URL, the branch or commit and the login)
-#   working-directory: the folder that holds main.py and requirements.txt, relative to
-#                      the repository root ("" = repository root)
-# The gateway installs requirements.txt from working-directory on its own.
-# Import with Force (Gateway Manager import screen, YAML) or: iagctl db import services.yml --force
+repositories:
+  - name: netconf-python
+    description: NETCONF Python driver for Cisco IOS XE and NX-OS — preview, push (confirmed commit), save and check via config_xml
+    # Set url to the repository the gateway should pull. For production pin
+    # reference to a release tag: the gateway pulls the repository on every
+    # service execution, so a branch reference deploys every merge at once.
+    url: https://github.com/chrisevz/netconf-python.git
+    reference: main
 
 decorators:
   - name: netconf-is-alive-input
@@ -484,8 +484,7 @@ services:
       Opens a NETCONF session and returns alive, software version, detected
       platform (iosxe, nxos or unknown) and the device's advertised capabilities.
       Optional check_tacacs=true adds a read-only tacacs result (IOS XE).
-    repository: YOUR-GATEWAY-REPOSITORY
-    working-directory: ""
+    repository: netconf-python
     filename: main.py
     decorator: netconf-is-alive-input
     runtime:
@@ -504,8 +503,7 @@ services:
       "xml-diff" (a structural get-config XML diff; NX-OS, and IOS XE images
       without get-modelled-config-clis). preview_mode is never absent or guessed;
       an operator approving a change needs to know which one they're looking at.
-    repository: YOUR-GATEWAY-REPOSITORY
-    working-directory: ""
+    repository: netconf-python
     filename: main.py
     decorator: netconf-preview-config-input
     runtime:
@@ -518,8 +516,7 @@ services:
     description: >-
       Retrieve running or candidate configuration as XML (optional subtree
       filter). Platforms: IOS XE and NX-OS.
-    repository: YOUR-GATEWAY-REPOSITORY
-    working-directory: ""
+    repository: netconf-python
     filename: main.py
     decorator: netconf-get-config-input
     runtime:
@@ -537,8 +534,7 @@ services:
       value so a push is refused if running config drifted in between. With
       confirm_timeout the commit is a persistent confirmed commit (the device
       rolls it back by itself unless netconf-confirm-commit is called).
-    repository: YOUR-GATEWAY-REPOSITORY
-    working-directory: ""
+    repository: netconf-python
     filename: main.py
     decorator: netconf-send-config-xml-input
     runtime:
@@ -553,8 +549,7 @@ services:
       survives a reload. Platforms: IOS XE (tries cisco-ia save-config, then
       Cisco-IOS-XE-rpc copy) and NX-OS (copy_running_config_src). Reports which
       method worked. Saves the whole running config, not just the last change.
-    repository: YOUR-GATEWAY-REPOSITORY
-    working-directory: ""
+    repository: netconf-python
     filename: main.py
     decorator: netconf-save-config-input
     runtime:
@@ -572,8 +567,7 @@ services:
       a narrow filter; no lock, no candidate. Returns only found, findings (short
       lines, capped) and findings_total, never the raw config or any key.
       Optional spare_ports (comma-separated names) adds spare_in_use.
-    repository: YOUR-GATEWAY-REPOSITORY
-    working-directory: ""
+    repository: netconf-python
     filename: main.py
     decorator: netconf-existing-config-check-input
     runtime:
@@ -589,8 +583,7 @@ services:
       Platforms: IOS XE and NX-OS. Makes the change permanent in running; it does
       not save to startup (run netconf-save-config after). Fails if the device's
       timer already ran out and it rolled the change back on its own.
-    repository: YOUR-GATEWAY-REPOSITORY
-    working-directory: ""
+    repository: netconf-python
     filename: main.py
     decorator: netconf-confirm-commit-input
     runtime:
@@ -604,8 +597,7 @@ services:
       Cancel a pending persistent confirmed commit now (using its persist_id),
       rolling the device back immediately instead of waiting for its timer.
       Platforms: IOS XE and NX-OS.
-    repository: YOUR-GATEWAY-REPOSITORY
-    working-directory: ""
+    repository: netconf-python
     filename: main.py
     decorator: netconf-cancel-commit-input
     runtime:
@@ -622,8 +614,7 @@ services:
       and before saving. Refuses while a lock or a pending confirmed commit exists, refuses to
       overwrite a custom STP priority, returns undo_lines, and verifies the STP bridge priority in
       a new session afterwards. IOS XE only.
-    repository: YOUR-GATEWAY-REPOSITORY
-    working-directory: ""
+    repository: netconf-python
     filename: main.py
     decorator: netconf-send-cli-lines-input
     runtime:
@@ -640,8 +631,7 @@ services:
       FAILURE lines within window_seconds of the newest log line, masks keys, passwords and SNMP
       communities, and returns refused_lines (at most max_lines), refused_lines_count and
       success_lines_count. A failed read returns read_ok=false with a short reason. IOS XE only.
-    repository: YOUR-GATEWAY-REPOSITORY
-    working-directory: ""
+    repository: netconf-python
     filename: main.py
     decorator: netconf-refused-lines-input
     runtime:
